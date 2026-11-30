@@ -37,7 +37,7 @@ jobs:
           MAX_AGE_MIN: "180"
           MAX_SEND_PER_RUN: "8"
           SEND_ON_FIRST_RUN: "true"
-        run: python football_bot.py
+        run: python football_news_bot.py
 
       - name: State dosyasını kaydet
         if: always()
