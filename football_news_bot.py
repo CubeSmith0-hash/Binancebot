@@ -1,6 +1,6 @@
 """
-Futbol Haber Sinyal Botu
-- Güvenilir RSS kaynaklarını tarar
+Futbol Haber Sinyal Botu (sürekli / anlık mod)
+- Güvenilir RSS kaynaklarını her POLL_INTERVAL saniyede bir paralel tarar
 - Spekülasyon/dedikodu haberlerini eler
 - Aciliyet seviyesi belirler (🔴 / 🟠 / 🟢)
 - Görsel/video ile Telegram kanalına gönderir
@@ -16,6 +16,7 @@ import time
 import html
 import logging
 from calendar import timegm
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import feedparser
@@ -31,9 +32,11 @@ ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 LANG = os.environ.get("BOT_LANG", "tr")  # tr = Türkçe özet, en = orijinal
 STATE_FILE = "football_state.json"
-MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "180"))
-MAX_SEND_PER_RUN = int(os.environ.get("MAX_SEND_PER_RUN", "8"))
+MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "120"))
+MAX_SEND_PER_CYCLE = int(os.environ.get("MAX_SEND_PER_CYCLE", "10"))
 SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "false").lower() == "true"
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))   # tarama aralığı (sn)
+RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "0"))         # 0 = tek tur, >0 = bu süre boyunca döngü
 
 # (isim, rss url, güven seviyesi: 1 = resmi/en güvenilir, 2 = prestijli medya)
 FEEDS = [
@@ -46,6 +49,8 @@ FEEDS = [
     ("The Independent", "https://www.independent.co.uk/sport/football/rss", 2),
     ("Telegraph", "https://www.telegraph.co.uk/football/rss.xml", 2),
     ("FourFourTwo", "https://www.fourfourtwo.com/feeds/all", 2),
+    ("CBS Sports", "https://www.cbssports.com/rss/headlines/soccer/", 2),
+    ("Football Italia", "https://football-italia.net/feed/", 2),
     ("Marca", "https://e00-marca.uecdn.es/rss/futbol/primera-division.xml", 2),
     ("AS", "https://as.com/rss/tags/ultimas_noticias.xml", 2),
     ("Gazzetta", "https://www.gazzetta.it/rss/calcio.xml", 2),
@@ -106,10 +111,12 @@ def load_state():
 
 
 def save_state(state):
-    state["seen"] = state["seen"][-4000:]
-    state["titles"] = state["titles"][-300:]
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    state["seen"] = state["seen"][-6000:]
+    state["titles"] = state["titles"][-400:]
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False)
+    os.replace(tmp, STATE_FILE)
 
 
 # ---------------------------------------------------------------- helpers
@@ -207,8 +214,10 @@ def shorten(text, n=100):
 
 # ---------------------------------------------------------------- çeviri
 _tr_cache = {}
-_fail = {"claude": 0, "gtx": 0, "mymemory": 0}  # 3 hata -> bu çalışmada devre dışı
+_fail = {"claude": 0, "gtx": 0, "mymemory": 0}  # 3 hata -> geçici devre dışı
+_fail_until = {"claude": 0, "gtx": 0, "mymemory": 0}
 MAX_FAIL = 3
+COOLDOWN = 300  # sn: devre dışı kalan çeviri yöntemi 5 dk sonra tekrar denenir
 
 
 def _claude(text):
@@ -268,6 +277,8 @@ def translate(text):
     text = text[:900]
     if text in _tr_cache:
         return _tr_cache[text]
+    if len(_tr_cache) > 500:
+        _tr_cache.clear()
 
     methods = []
     if ANTHROPIC_KEY:
@@ -275,9 +286,12 @@ def translate(text):
     methods += [("gtx", _gtx), ("mymemory", _mymemory)]
 
     result = None
+    now = time.time()
     for name, fn in methods:
         if _fail[name] >= MAX_FAIL:
-            continue
+            if now < _fail_until[name]:
+                continue
+            _fail[name] = 0  # bekleme bitti, tekrar dene
         try:
             result = fn(text)
             if result:
@@ -285,11 +299,12 @@ def translate(text):
                 break
         except Exception as e:
             _fail[name] += 1
+            if _fail[name] >= MAX_FAIL:
+                _fail_until[name] = time.time() + COOLDOWN
             log.warning("%s çeviri hatası: %s", name, str(e)[:100])
 
     result = result or text
     _tr_cache[text] = result
-    time.sleep(0.5)
     return result
 
 
@@ -337,11 +352,11 @@ def send_signal(item):
     return ok
 
 
-# ---------------------------------------------------------------- main
+# ---------------------------------------------------------------- tarama
 def fetch_feed(url):
     """RSS'i tarayıcı başlıklarıyla çek, feedparser'a içeriği ver."""
     try:
-        r = requests.get(url, headers=UA, timeout=15)
+        r = requests.get(url, headers=UA, timeout=12)
         if r.ok and r.content:
             return feedparser.parse(r.content)
     except Exception:
@@ -349,41 +364,50 @@ def fetch_feed(url):
     return feedparser.parse(url, request_headers=UA)
 
 
-def collect(state):
-    seen = set(state["seen"])
-    items = []
-    for name, url, trust in FEEDS:
-        try:
-            feed = fetch_feed(url)
-            if not feed.entries:
-                log.warning("Boş/erişilemeyen kaynak: %s", name)
+def _scan_one(feed_def):
+    name, url, trust = feed_def
+    try:
+        feed = fetch_feed(url)
+        if not feed.entries:
+            log.warning("Boş/erişilemeyen kaynak: %s", name)
+            return []
+        out = []
+        for e in feed.entries[:25]:
+            link = e.get("link", "")
+            uid = e.get("id") or link
+            if not uid:
                 continue
-            for e in feed.entries[:25]:
-                link = e.get("link", "")
-                uid = e.get("id") or link
-                if not uid or uid in seen:
+            title = clean_text(e.get("title", ""))
+            if not title:
+                continue
+            out.append({"uid": uid, "title": title, "link": link,
+                        "source": name, "trust": trust, "entry": e})
+        return out
+    except Exception as ex:
+        log.error("%s taranamadı: %s", name, ex)
+        return []
+
+
+def collect(state):
+    """Tüm kaynakları paralel tarar, daha önce görülmeyenleri döndürür."""
+    seen = set(state["seen"])
+    items, batch_uids = [], set()
+    with ThreadPoolExecutor(max_workers=len(FEEDS)) as ex:
+        for result in ex.map(_scan_one, FEEDS):
+            for it in result:
+                if it["uid"] in seen or it["uid"] in batch_uids:
                     continue
-                title = clean_text(e.get("title", ""))
-                if not title:
-                    continue
-                items.append({
-                    "uid": uid, "title": title, "link": link, "source": name,
-                    "trust": trust, "entry": e,
-                })
-        except Exception as ex:
-            log.error("%s taranamadı: %s", name, ex)
+                batch_uids.add(it["uid"])
+                items.append(it)
     return items
 
 
-def main():
-    if not TOKEN or not CHAT_ID:
-        raise SystemExit("TELEGRAM_BOT_TOKEN ve TELEGRAM_CHAT_ID gerekli")
-
-    state = load_state()
+def run_cycle(state):
     first_run = not state.get("initialized")
     items = collect(state)
     log.info("%d yeni aday haber", len(items))
 
+    # en güvenilir kaynak önce, kendi içinde en yeni önce
     items.sort(key=lambda i: (i["trust"], entry_age_min(i["entry"])))
 
     sent = 0
@@ -403,7 +427,9 @@ def main():
         if any(similar(it["title"], t) for t in state["titles"]):
             log.info("Tekrar haber elendi: %s", it["title"])
             continue
-        if sent >= MAX_SEND_PER_RUN:
+        if sent >= MAX_SEND_PER_CYCLE:
+            # limit aşıldı: bu haberi "görüldü" sayma, sonraki turda tekrar denensin
+            state["seen"].pop()
             continue
 
         image, video = find_media(e)
@@ -417,12 +443,40 @@ def main():
         if send_signal(it):
             sent += 1
             state["titles"].append(it["title"])
-            time.sleep(1.5)
+            time.sleep(1)
+        else:
+            # gönderilemedi: bir sonraki turda yeniden denensin
+            state["seen"].pop()
 
     state["initialized"] = True
     state["last_run"] = datetime.now(timezone.utc).isoformat()
     save_state(state)
-    log.info("Bitti. Gönderilen: %d", sent)
+    log.info("Tur bitti. Gönderilen: %d", sent)
+
+
+def main():
+    if not TOKEN or not CHAT_ID:
+        raise SystemExit("TELEGRAM_BOT_TOKEN ve TELEGRAM_CHAT_ID gerekli")
+
+    state = load_state()
+    started = time.time()
+
+    while True:
+        cycle_start = time.time()
+        try:
+            run_cycle(state)
+        except Exception as ex:
+            log.exception("Tur hatası: %s", ex)
+
+        if RUN_SECONDS <= 0:
+            break
+        elapsed = time.time() - started
+        if elapsed + POLL_INTERVAL >= RUN_SECONDS:
+            break
+        time.sleep(max(1, POLL_INTERVAL - (time.time() - cycle_start)))
+
+    save_state(state)
+    log.info("Çıkış.")
 
 
 if __name__ == "__main__":
