@@ -3,7 +3,7 @@ Futbol Haber Sinyal Botu
 - Güvenilir RSS kaynaklarını tarar (yabancı + Türk medya)
 - Spekülasyon/dedikodu haberlerini eler
 - Aciliyet seviyesi belirler (🔴 / 🟠 / 🟢)
-- Sadece KALİTELİ görsel/video ile Telegram kanalına gönderir
+- Haberin kendi görselini EN YÜKSEK kalitede, varsa videosunu birlikte gönderir
 - Gönderilen haberleri football_state.json içinde tutar (tekrar atmaz)
 
 Gerekli secret'lar: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -15,10 +15,7 @@ import re
 import json
 import time
 import html
-import shutil
 import logging
-import tempfile
-import subprocess
 from calendar import timegm
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
@@ -28,8 +25,8 @@ import requests
 from bs4 import BeautifulSoup
 
 try:
-    from PIL import Image, ImageStat
-except Exception:  # Pillow yoksa görseller doğrulanamaz, kullanılmaz
+    from PIL import Image
+except Exception:
     Image = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -45,14 +42,11 @@ MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "60"))
 MAX_SEND_PER_RUN = int(os.environ.get("MAX_SEND_PER_RUN", "8"))
 SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "false").lower() == "true"
 
-# Kalite eşikleri
-MIN_IMG_W = int(os.environ.get("MIN_IMG_W", "800"))
-MIN_IMG_H = int(os.environ.get("MIN_IMG_H", "450"))
-MIN_IMG_BYTES = int(os.environ.get("MIN_IMG_BYTES", "30000"))
-MIN_VIDEO_H = int(os.environ.get("MIN_VIDEO_H", "480"))
-MAX_VIDEO_MB = int(os.environ.get("MAX_VIDEO_MB", "40"))
-MAX_VIDEO_SEC = int(os.environ.get("MAX_VIDEO_SEC", "300"))
-# true yapılırsa kaliteli görsel/video bulunamayan haber hiç gönderilmez
+# Görsel: bundan küçük (küçük resim/thumbnail) olanlar kullanılmaz
+MIN_IMG_W = int(os.environ.get("MIN_IMG_W", "700"))
+MIN_IMG_H = int(os.environ.get("MIN_IMG_H", "390"))
+MAX_VIDEO_MB = int(os.environ.get("MAX_VIDEO_MB", "45"))  # Telegram bot sınırı 50 MB
+# true yapılırsa görseli/videosu olmayan haber hiç gönderilmez
 REQUIRE_MEDIA = os.environ.get("REQUIRE_MEDIA", "false").lower() == "true"
 
 
@@ -142,10 +136,8 @@ UA = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-BAD_FILE_WORDS = [
-    "logo", "placeholder", "avatar", "sprite", "icon", "blank", "favicon",
-    "noimage", "no-image", "no_image", "default", "spacer", "pixel", "watermark",
-]
+BAD_FILE_WORDS = ["logo", "placeholder", "avatar", "sprite", "icon", "blank", "favicon",
+                  "noimage", "no-image", "no_image", "spacer", "pixel"]
 
 
 # ---------------------------------------------------------------- state
@@ -250,8 +242,7 @@ def uniq(seq):
 
 # ---------------------------------------------------------------- medya: aday toplama
 def is_video_url(u):
-    path = urlparse(u).path.lower()
-    return path.endswith((".mp4", ".m4v", ".mov")) and ".m3u8" not in u.lower()
+    return urlparse(u).path.lower().endswith((".mp4", ".m4v", ".mov"))
 
 
 def decode_gnews(url):
@@ -303,7 +294,7 @@ def rss_media_candidates(entry):
             continue
         typ = ((m.get("type") or "") + (m.get("medium") or "")).lower()
         if "video" in typ or is_video_url(url):
-            if is_video_url(url) or "mp4" in typ:
+            if is_video_url(url):
                 vids.append(url)
         else:
             imgs.append((_int(m.get("width")), url))
@@ -328,12 +319,11 @@ def rss_media_candidates(entry):
 
 
 def upgrade_urls(u):
-    """Küçük resim URL'sinin büyük sürümünü de dener (olmazsa orijinal kalır)."""
+    """Küçük resim URL'sinin büyük/orijinal sürümünü de dener."""
     out = []
-    u2 = re.sub(r"(ichef\.bbci\.co\.uk/(?:ace/)?(?:standard|news)/)\d+/", r"\g<1>1024/", u)
-    out.append(u2)
-    u3 = re.sub(r"-\d{2,4}x\d{2,4}(\.(?:jpe?g|png|webp))", r"\1", u)
-    out.append(u3)
+    out.append(re.sub(r"(ichef\.bbci\.co\.uk/(?:ace/)?(?:standard|news)/)\d+/",
+                      r"\g<1>1024/", u))
+    out.append(re.sub(r"-\d{2,4}x\d{2,4}(\.(?:jpe?g|png|webp))", r"\1", u))
     if "i.guim.co.uk" in u:
         out.append(re.sub(r"width=\d+", "width=1200", u))
     out.append(u)
@@ -363,10 +353,10 @@ def download(url, max_mb, referer=None, timeout=20):
         return None
 
 
-# ---------------------------------------------------------------- medya: kalite kontrol
+# ---------------------------------------------------------------- medya: seçim
 def check_image(data, url=""):
-    """Kaliteliyse (bytes, w, h) döndürür, değilse None."""
-    if Image is None or not data or len(data) < MIN_IMG_BYTES:
+    """Küçük resim/logo değilse (bytes, w, h) döndürür."""
+    if Image is None or not data or len(data) < 20000:
         return None
     name = os.path.basename(urlparse(url).path).lower()
     if any(w in name for w in BAD_FILE_WORDS):
@@ -380,109 +370,51 @@ def check_image(data, url=""):
     w, h = im.size
     if w < MIN_IMG_W or h < MIN_IMG_H:
         return None
-    ratio = w / h
-    if ratio < 0.6 or ratio > 2.4:
-        return None
-    try:  # boş / tek renkli resimleri ele
-        stat = ImageStat.Stat(im.convert("L"))
-        if stat.stddev[0] < 12:
-            return None
-    except Exception:
-        pass
-    # Telegram sınırları: w+h <= 10000, dosya <= 10MB
+    # Telegram: JPEG/PNG, w+h <= 10000, dosya <= 10 MB. Değilse yüksek kalitede JPEG'e çevir.
     if fmt in ("JPEG", "PNG") and len(data) <= 9 * 1024 * 1024 and (w + h) <= 10000:
         return data, w, h
     try:
         im = im.convert("RGB")
         if max(w, h) > 2560:
-            scale = 2560 / max(w, h)
-            im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+            s = 2560 / max(w, h)
+            im = im.resize((int(w * s), int(h * s)), Image.LANCZOS)
         buf = io.BytesIO()
-        im.save(buf, "JPEG", quality=92)
+        im.save(buf, "JPEG", quality=95)
         return buf.getvalue(), im.size[0], im.size[1]
     except Exception:
         return None
 
 
-def probe_video(data):
-    """ffprobe varsa {'w','h','codec','dur'} döndürür, yoksa None."""
-    if not shutil.which("ffprobe"):
-        return None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
-            f.write(data)
-            f.flush()
-            out = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                 "-show_entries", "stream=width,height,codec_name:format=duration",
-                 "-of", "json", f.name],
-                capture_output=True, text=True, timeout=30,
-            )
-        info = json.loads(out.stdout)
-        s = info["streams"][0]
-        return {
-            "w": _int(s.get("width")), "h": _int(s.get("height")),
-            "codec": s.get("codec_name", ""),
-            "dur": float(info.get("format", {}).get("duration") or 0),
-        }
-    except Exception:
-        return {"w": 0, "h": 0, "codec": "", "dur": 0, "bad": True}
-
-
-def check_video(data):
-    """Kaliteliyse (bytes, w, h) döndürür, değilse None."""
-    if not data or len(data) < 500 * 1024:
-        return None
-    info = probe_video(data)
-    if info is None:  # ffprobe yok: doğrulanamadı, sadece boyuta güven
-        log.warning("ffprobe yok, video çözünürlüğü doğrulanamadı")
-        return data, None, None
-    if info.get("bad"):
-        return None
-    if info["h"] < MIN_VIDEO_H or info["codec"] != "h264":
-        return None
-    if info["dur"] and info["dur"] > MAX_VIDEO_SEC:
-        return None
-    return data, info["w"], info["h"]
-
-
 def pick_image(cands, referer):
+    """Adaylar arasından en büyük (en kaliteli) görseli seçer."""
     best = None
     for url in cands:
         data = download(url, 12, referer)
         res = check_image(data, url) if data else None
-        if not res:
-            continue
-        if best is None or res[1] * res[2] > best[1] * best[2]:
+        if res and (best is None or res[1] * res[2] > best[1] * best[2]):
             best = res
-        if res[1] >= 1280:  # yeterince büyük, aramayı bitir
-            break
     return best
 
 
 def pick_video(cands, referer):
     for url in cands:
-        data = download(url, MAX_VIDEO_MB, referer, timeout=60)
-        res = check_video(data) if data else None
-        if res:
-            return res
+        data = download(url, MAX_VIDEO_MB, referer, timeout=90)
+        if data and len(data) > 200 * 1024 and data[4:8] == b"ftyp":  # geçerli mp4
+            return data
     return None
 
 
 def get_media(item):
-    """Haber için kaliteli (photo, video) döndürür. Her biri (bytes, w, h) veya None."""
+    """Haberin kendi görseli (en yüksek kalite) ve varsa videosu."""
     e = item["entry"]
     page_url = item["link"]
     if item["gnews"]:
         real = decode_gnews(page_url)
+        page_url = real or ""
         if real:
-            page_url = real
             item["link"] = real
-        else:
-            page_url = ""
 
-    meta = page_meta(page_url) if page_url and "news.google.com" not in page_url \
-        else {"images": [], "videos": []}
+    meta = page_meta(page_url) if page_url else {"images": [], "videos": []}
     rss_imgs, rss_vids = rss_media_candidates(e)
 
     img_cands = []
@@ -630,25 +562,20 @@ def send_signal(item):
 
     if photo or video:
         cap = build_caption(item, title, summ, 1024)
-        if photo and video:
+        if photo and video:  # görsel + video birlikte, tek albüm
             media = [
                 {"type": "photo", "media": "attach://p", "caption": cap, "parse_mode": "HTML"},
                 {"type": "video", "media": "attach://v", "supports_streaming": True},
             ]
-            if video[1] and video[2]:
-                media[1]["width"], media[1]["height"] = video[1], video[2]
             ok, _ = tg("sendMediaGroup",
-                       files={"p": ("photo.jpg", photo[0]), "v": ("video.mp4", video[0])},
+                       files={"p": ("photo.jpg", photo[0]), "v": ("video.mp4", video)},
                        chat_id=CHAT_ID, media=json.dumps(media))
             if ok:
                 return True
         if video:
-            extra = {}
-            if video[1] and video[2]:
-                extra = {"width": video[1], "height": video[2]}
-            ok, _ = tg("sendVideo", files={"video": ("video.mp4", video[0])},
+            ok, _ = tg("sendVideo", files={"video": ("video.mp4", video)},
                        chat_id=CHAT_ID, caption=cap, parse_mode="HTML",
-                       supports_streaming="true", **extra)
+                       supports_streaming="true")
             if ok:
                 return True
         if photo:
@@ -660,8 +587,8 @@ def send_signal(item):
     if REQUIRE_MEDIA:
         return False
     cap = build_caption(item, title, summ, 4096)
-    ok, resp = tg("sendMessage", chat_id=CHAT_ID, text=cap, parse_mode="HTML",
-                  disable_web_page_preview=False)
+    ok, _ = tg("sendMessage", chat_id=CHAT_ID, text=cap, parse_mode="HTML",
+               disable_web_page_preview=False)
     return ok
 
 
@@ -749,7 +676,7 @@ def main():
         photo, video = get_media(it)
         log.info("Medya [%s]: foto=%s video=%s", it["title"][:40],
                  f"{photo[1]}x{photo[2]}" if photo else "yok",
-                 f"{video[1]}x{video[2]}" if video else "yok")
+                 "var" if video else "yok")
         if REQUIRE_MEDIA and not (photo or video):
             continue
 
