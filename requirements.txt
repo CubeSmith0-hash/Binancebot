@@ -1,4 +1,5 @@
 feedparser
 requests
 beautifulsoup4
-deep-translator
+Pillow
+googlenewsdecoder
