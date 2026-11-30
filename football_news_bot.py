@@ -191,45 +191,14 @@ def summarize(text, n_sentences=3, limit=420):
     return out[:limit].rsplit(" ", 1)[0] + "…" if len(out) > limit else out
 
 
-_tr_cache = {}
-
-
 def translate(text):
-    if LANG != "tr" or not text:
+    if LANG != "tr" or not text or GoogleTranslator is None:
         return text
-    text = text[:450]
-    if text in _tr_cache:
-        return _tr_cache[text]
-
-    result = None
-
-    # 1) Google, 3 deneme, aralara bekleme koyarak
-    if GoogleTranslator is not None:
-        for attempt in range(3):
-            try:
-                result = GoogleTranslator(source="auto", target="tr").translate(text)
-                if result:
-                    break
-            except Exception as e:
-                log.warning("Google çeviri hatası (%s): %s", attempt + 1, str(e)[:80])
-                time.sleep(3 * (attempt + 1))
-
-    # 2) Yedek: MyMemory (ücretsiz, anahtar gerekmez)
-    if not result:
-        try:
-            r = requests.get(
-                "https://api.mymemory.translated.net/get",
-                params={"q": text, "langpair": "en|tr"},
-                timeout=15,
-            )
-            result = r.json()["responseData"]["translatedText"]
-        except Exception as e:
-            log.warning("MyMemory hatası: %s", e)
-
-    result = result or text
-    _tr_cache[text] = result
-    time.sleep(1)  # istekleri yavaşlat
-    return result
+    try:
+        return GoogleTranslator(source="auto", target="tr").translate(text[:4500])
+    except Exception as e:
+        log.warning("Çeviri hatası: %s", e)
+        return text
 
 
 # ---------------------------------------------------------------- telegram
