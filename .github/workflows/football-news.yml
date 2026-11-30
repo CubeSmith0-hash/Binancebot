@@ -15,7 +15,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
 
@@ -26,12 +26,16 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      - name: ffmpeg (video kalite kontrolü için)
+        run: command -v ffprobe >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
       - name: Run bot (her 60 sn'de bir, 4 tur)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           BOT_LANG: tr
-          SEND_ON_FIRST_RUN: "true"
+          REQUIRE_MEDIA: "false"
         run: |
           for i in 1 2 3 4; do
             python football_news_bot.py || true
