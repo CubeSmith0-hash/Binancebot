@@ -43,18 +43,19 @@ FEEDS = [
     ("UEFA", "https://www.uefa.com/rssfeed/news/rss.xml", 1),
     ("BBC Sport", "https://feeds.bbci.co.uk/sport/football/rss.xml", 1),
     ("Sky Sports", "https://www.skysports.com/rss/12040", 1),
-    ("ESPN", "https://www.espn.com/espn/rss/soccer/news", 2),
     ("The Guardian", "https://www.theguardian.com/football/rss", 2),
-    ("Goal", "https://www.goal.com/feeds/en/news", 2),
     ("The Independent", "https://www.independent.co.uk/sport/football/rss", 2),
-    ("Telegraph", "https://www.telegraph.co.uk/football/rss.xml", 2),
     ("FourFourTwo", "https://www.fourfourtwo.com/feeds/all", 2),
     ("CBS Sports", "https://www.cbssports.com/rss/headlines/soccer/", 2),
     ("Football Italia", "https://football-italia.net/feed/", 2),
     ("Marca", "https://e00-marca.uecdn.es/rss/futbol/primera-division.xml", 2),
-    ("AS", "https://as.com/rss/tags/ultimas_noticias.xml", 2),
     ("Gazzetta", "https://www.gazzetta.it/rss/calcio.xml", 2),
-    ("L'Équipe", "https://www.lequipe.fr/rss/actu_rss_Football.xml", 2),
+    # Doğrudan erişilemeyen siteler: Google News RSS üzerinden
+    ("ESPN", "https://news.google.com/rss/search?q=site:espn.com+soccer+when:3h&hl=en-US&gl=US&ceid=US:en", 2),
+    ("Goal", "https://news.google.com/rss/search?q=site:goal.com+when:3h&hl=en-US&gl=US&ceid=US:en", 2),
+    ("Telegraph", "https://news.google.com/rss/search?q=site:telegraph.co.uk+football+when:3h&hl=en-GB&gl=GB&ceid=GB:en", 2),
+    ("AS", "https://news.google.com/rss/search?q=site:as.com+futbol+when:3h&hl=es&gl=ES&ceid=ES:es", 2),
+    ("L'Équipe", "https://news.google.com/rss/search?q=site:lequipe.fr+football+when:3h&hl=fr&gl=FR&ceid=FR:fr", 2),
 ]
 
 RUMOR_WORDS = [
@@ -142,7 +143,7 @@ def entry_age_min(entry):
     return (time.time() - timegm(t)) / 60
 
 
-def find_media(entry):
+def find_media(entry, allow_page_fetch=True):
     """(image_url, video_url) döndürür."""
     image, video = None, None
     for m in entry.get("media_content", []) or []:
@@ -164,7 +165,7 @@ def find_media(entry):
         for src in re.findall(r'<img[^>]+src="([^"]+)"', entry.get("summary", "") or ""):
             image = src
             break
-    if not image and entry.get("link"):
+    if not image and allow_page_fetch and entry.get("link"):
         try:
             r = requests.get(entry["link"], headers=UA, timeout=8)
             og = BeautifulSoup(r.text, "html.parser").find("meta", property="og:image")
@@ -328,13 +329,12 @@ def send_signal(item):
     title_tr = shorten(translate(item["title"]))
     summ = translate(item["summary"]) if item["summary"] else ""
     esc = html.escape
-    caption = (
-        f"{item['urgency']}\n\n"
-        f"<b>{esc(title_tr)}</b>\n\n"
-        f"{esc(summ)}\n\n"
-        f"📰 <a href=\"{esc(item['link'])}\">{esc(item['source'])}</a>\n"
-        f"{item['tags']}"
-    )
+    parts = [item["urgency"], f"<b>{esc(title_tr)}</b>"]
+    if summ:
+        parts.append(esc(summ))
+    parts.append(f"📰 <a href=\"{esc(item['link'])}\">{esc(item['source'])}</a>\n{item['tags']}")
+    caption = "\n\n".join(parts)
+
     if item["video"]:
         ok, _ = tg("sendVideo", chat_id=CHAT_ID, video=item["video"],
                    caption=caption[:1024], parse_mode="HTML")
@@ -366,6 +366,7 @@ def fetch_feed(url):
 
 def _scan_one(feed_def):
     name, url, trust = feed_def
+    gnews = "news.google.com" in url
     try:
         feed = fetch_feed(url)
         if not feed.entries:
@@ -378,10 +379,12 @@ def _scan_one(feed_def):
             if not uid:
                 continue
             title = clean_text(e.get("title", ""))
+            if gnews and " - " in title:
+                title = title.rsplit(" - ", 1)[0].strip()  # sondaki kaynak adını at
             if not title:
                 continue
             out.append({"uid": uid, "title": title, "link": link,
-                        "source": name, "trust": trust, "entry": e})
+                        "source": name, "trust": trust, "entry": e, "gnews": gnews})
         return out
     except Exception as ex:
         log.error("%s taranamadı: %s", name, ex)
@@ -420,7 +423,8 @@ def run_cycle(state):
         if entry_age_min(e) > MAX_AGE_MIN:
             continue
 
-        summary_raw = clean_text(e.get("summary", ""))
+        # Google News özetleri sadece başlık tekrarı olduğu için boş bırakılır
+        summary_raw = "" if it["gnews"] else clean_text(e.get("summary", ""))
         if is_rumor(it["title"], summary_raw):
             log.info("Spekülasyon elendi: %s", it["title"])
             continue
@@ -428,11 +432,11 @@ def run_cycle(state):
             log.info("Tekrar haber elendi: %s", it["title"])
             continue
         if sent >= MAX_SEND_PER_CYCLE:
-            # limit aşıldı: bu haberi "görüldü" sayma, sonraki turda tekrar denensin
+            # limit aşıldı: görüldü sayma, sonraki turda tekrar denensin
             state["seen"].pop()
             continue
 
-        image, video = find_media(e)
+        image, video = find_media(e, allow_page_fetch=not it["gnews"])
         it.update({
             "summary": summarize(summary_raw),
             "urgency": urgency(it["title"], summary_raw, it["trust"]),
@@ -445,7 +449,7 @@ def run_cycle(state):
             state["titles"].append(it["title"])
             time.sleep(1)
         else:
-            # gönderilemedi: bir sonraki turda yeniden denensin
+            # gönderilemedi: sonraki turda yeniden denensin
             state["seen"].pop()
 
     state["initialized"] = True
