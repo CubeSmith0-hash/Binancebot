@@ -1,6 +1,6 @@
 """
 Futbol Haber Sinyal Botu
-- Güvenilir RSS kaynaklarını tarar (yabancı + Türk medya)
+- Güvenilir RSS kaynaklarını tarar
 - Spekülasyon/dedikodu haberlerini eler
 - Aciliyet seviyesi belirler (🔴 / 🟠 / 🟢)
 - Görsel/video ile Telegram kanalına gönderir
@@ -31,52 +31,31 @@ ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 LANG = os.environ.get("BOT_LANG", "tr")  # tr = Türkçe özet, en = orijinal
 STATE_FILE = "football_state.json"
-MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "180"))   # GitHub cron gecikmelerine karşı 3 saat
+MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "180"))
 MAX_SEND_PER_RUN = int(os.environ.get("MAX_SEND_PER_RUN", "8"))
 SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "false").lower() == "true"
 
-
-def F(name, url, trust, lang="en", gnews=False):
-    """lang='tr' ise çeviri yapılmaz. gnews=True ise Google News RSS'tir."""
-    return {"name": name, "url": url, "trust": trust, "lang": lang, "gnews": gnews}
-
-
-# trust: 1 = resmi/en güvenilir, 2 = prestijli medya
+# (isim, rss url, güven seviyesi: 1 = resmi/en güvenilir, 2 = prestijli medya)
 FEEDS = [
-    # --- Yabancı kaynaklar
-    F("UEFA", "https://www.uefa.com/rssfeed/news/rss.xml", 1),
-    F("BBC Sport", "https://feeds.bbci.co.uk/sport/football/rss.xml", 1),
-    F("Sky Sports", "https://www.skysports.com/rss/12040", 1),
-    F("ESPN", "https://www.espn.com/espn/rss/soccer/news", 2),
-    F("The Guardian", "https://www.theguardian.com/football/rss", 2),
-    F("Goal", "https://www.goal.com/feeds/en/news", 2),
-    F("The Independent", "https://www.independent.co.uk/sport/football/rss", 2),
-    F("Telegraph", "https://www.telegraph.co.uk/football/rss.xml", 2),
-    F("FourFourTwo", "https://www.fourfourtwo.com/feeds/all", 2),
-    F("Marca", "https://e00-marca.uecdn.es/rss/futbol/primera-division.xml", 2, "es"),
-    F("AS", "https://as.com/rss/tags/ultimas_noticias.xml", 2, "es"),
-    F("Gazzetta", "https://www.gazzetta.it/rss/calcio.xml", 2, "it"),
-    F("L'Équipe", "https://www.lequipe.fr/rss/actu_rss_Football.xml", 2, "fr"),
-    # --- Türk medya (Türkçe, çevrilmez)
-    F("beIN SPORTS", "https://news.google.com/rss/search?q=site:beinsports.com.tr+when:2h"
-                     "&hl=tr&gl=TR&ceid=TR:tr", 1, "tr", gnews=True),
-    F("Fanatik", "https://www.fanatik.com.tr/rss/anasayfa", 2, "tr"),
-    F("Fotomaç", "https://www.fotomac.com.tr/rss/anasayfa.xml", 2, "tr"),
-    F("A Spor", "https://www.aspor.com.tr/rss/anasayfa.xml", 2, "tr"),
-    F("Sabah Spor", "https://www.sabah.com.tr/rss/spor.xml", 2, "tr"),
-    F("NTV Spor", "https://www.ntvspor.net/rss", 2, "tr"),
-    F("Hürriyet Spor", "https://www.hurriyet.com.tr/rss/spor", 2, "tr"),
-    F("Habertürk Spor", "https://www.haberturk.com/rss/spor.xml", 2, "tr"),
-    F("Milliyet Spor", "https://www.milliyet.com.tr/rss/rssnew/sporrss.xml", 2, "tr"),
-    F("Anadolu Ajansı", "https://www.aa.com.tr/tr/rss/default?cat=spor", 1, "tr"),
+    ("UEFA", "https://www.uefa.com/rssfeed/news/rss.xml", 1),
+    ("BBC Sport", "https://feeds.bbci.co.uk/sport/football/rss.xml", 1),
+    ("Sky Sports", "https://www.skysports.com/rss/12040", 1),
+    ("ESPN", "https://www.espn.com/espn/rss/soccer/news", 2),
+    ("The Guardian", "https://www.theguardian.com/football/rss", 2),
+    ("Goal", "https://www.goal.com/feeds/en/news", 2),
+    ("The Independent", "https://www.independent.co.uk/sport/football/rss", 2),
+    ("Telegraph", "https://www.telegraph.co.uk/football/rss.xml", 2),
+    ("FourFourTwo", "https://www.fourfourtwo.com/feeds/all", 2),
+    ("Marca", "https://e00-marca.uecdn.es/rss/futbol/primera-division.xml", 2),
+    ("AS", "https://as.com/rss/tags/ultimas_noticias.xml", 2),
+    ("Gazzetta", "https://www.gazzetta.it/rss/calcio.xml", 2),
+    ("L'Équipe", "https://www.lequipe.fr/rss/actu_rss_Football.xml", 2),
 ]
 
 RUMOR_WORDS = [
     "rumour", "rumor", "gossip", "linked with", "eyeing", "eyes move", "tipped to",
     "could join", "wants to sign", "monitoring", "transfer talk", "paper talk",
-    # Türkçe
-    "iddia", "söylenti", "kulis", "radarında", "gözüne kestirdi", "gözünü dikti",
-    "ilgileniyor", "masada", "gündemde", "dedikodu",
+    "iddia", "söylenti",
 ]
 
 RED_WORDS = [
@@ -84,17 +63,10 @@ RED_WORDS = [
     "ruled out", "injury", "injured", "banned", "suspended", "dies", "death",
     "wins the", "champions", "title", "appointed", "resigns", "world record",
     "red card", "scandal", "investigation",
-    # Türkçe
-    "resmen", "imzayı attı", "imza attı", "sakatlandı", "sakatlık", "kırmızı kart",
-    "istifa", "görevden alındı", "vefat", "hayatını kaybetti", "şampiyon",
-    "ceza aldı", "kadro dışı", "yolları ayrıldı", "ayrıldı",
 ]
 ORANGE_WORDS = [
     "agree", "agreed", "bid", "deal", "talks", "lineup", "squad", "contract",
     "extend", "return", "doubt", "fitness", "preview", "draw", "fixture",
-    # Türkçe
-    "anlaşma", "anlaştı", "teklif", "ilk 11", "kadro", "sözleşme", "transfer",
-    "karar", "açıklama", "son dakika", "bonservis",
 ]
 
 HASHTAGS = {
@@ -105,15 +77,11 @@ HASHTAGS = {
     "inter": "#Inter", "milan": "#ACMilan", "napoli": "#Napoli", "psg": "#PSG",
     "galatasaray": "#Galatasaray", "fenerbahçe": "#Fenerbahce", "fenerbahce": "#Fenerbahce",
     "beşiktaş": "#Besiktas", "besiktas": "#Besiktas", "trabzonspor": "#Trabzonspor",
-    "başakşehir": "#Basaksehir", "samsunspor": "#Samsunspor",
     "premier league": "#PremierLeague", "la liga": "#LaLiga", "serie a": "#SerieA",
     "bundesliga": "#Bundesliga", "ligue 1": "#Ligue1", "süper lig": "#SüperLig",
-    "champions league": "#UCL", "şampiyonlar ligi": "#UCL",
-    "europa league": "#UEL", "avrupa ligi": "#UEL", "world cup": "#WorldCup",
-    "dünya kupası": "#WorldCup", "a milli": "#ATakım", "milli takım": "#Milliler",
-    "tff": "#TFF", "fifa": "#FIFA", "uefa": "#UEFA", "mbappe": "#Mbappe",
-    "mbappé": "#Mbappe", "haaland": "#Haaland", "messi": "#Messi",
-    "ronaldo": "#Ronaldo", "salah": "#Salah",
+    "champions league": "#UCL", "europa league": "#UEL", "world cup": "#WorldCup",
+    "fifa": "#FIFA", "uefa": "#UEFA", "mbappe": "#Mbappe", "mbappé": "#Mbappe",
+    "haaland": "#Haaland", "messi": "#Messi", "ronaldo": "#Ronaldo", "salah": "#Salah",
 }
 
 UA = {
@@ -138,24 +106,19 @@ def load_state():
 
 
 def save_state(state):
-    state["seen"] = state["seen"][-5000:]
-    state["titles"] = state["titles"][-400:]
+    state["seen"] = state["seen"][-4000:]
+    state["titles"] = state["titles"][-300:]
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- helpers
-def low(s):
-    """Türkçe 'İ' harfini düzgün küçültür."""
-    return (s or "").replace("İ", "i").lower()
-
-
 def clean_text(raw):
     return re.sub(r"\s+", " ", BeautifulSoup(raw or "", "html.parser").get_text(" ")).strip()
 
 
 def tokens(title):
-    return {w for w in re.findall(r"\w+", low(title)) if len(w) > 3}
+    return {w for w in re.findall(r"\w+", title.lower()) if len(w) > 3}
 
 
 def similar(a, b):
@@ -166,14 +129,13 @@ def similar(a, b):
 
 
 def entry_age_min(entry):
-    """Haberin yaşı (dakika). Tarih yoksa None döner."""
     t = entry.get("published_parsed") or entry.get("updated_parsed")
     if not t:
-        return None
+        return 0
     return (time.time() - timegm(t)) / 60
 
 
-def find_media(entry, allow_og=True):
+def find_media(entry):
     """(image_url, video_url) döndürür."""
     image, video = None, None
     for m in entry.get("media_content", []) or []:
@@ -195,7 +157,7 @@ def find_media(entry, allow_og=True):
         for src in re.findall(r'<img[^>]+src="([^"]+)"', entry.get("summary", "") or ""):
             image = src
             break
-    if not image and allow_og and entry.get("link"):
+    if not image and entry.get("link"):
         try:
             r = requests.get(entry["link"], headers=UA, timeout=8)
             og = BeautifulSoup(r.text, "html.parser").find("meta", property="og:image")
@@ -207,7 +169,7 @@ def find_media(entry, allow_og=True):
 
 
 def urgency(title, summary, trust):
-    text = low(f"{title} {summary}")
+    text = f"{title} {summary}".lower()
     if any(w in text for w in RED_WORDS):
         return "🔴 ACİL"
     if any(w in text for w in ORANGE_WORDS) or trust == 1:
@@ -216,15 +178,15 @@ def urgency(title, summary, trust):
 
 
 def is_rumor(title, summary):
-    t = low(title)
+    t = f"{title}".lower()
     return any(w in t for w in RUMOR_WORDS)
 
 
 def make_hashtags(text):
-    t = low(text)
+    low = text.lower()
     tags = []
     for k, v in HASHTAGS.items():
-        if k in t and v not in tags:
+        if k in low and v not in tags:
             tags.append(v)
     tags.append("#Futbol")
     return " ".join(tags[:6])
@@ -300,8 +262,8 @@ def _mymemory(text):
     return out.strip()
 
 
-def translate(text, lang="en"):
-    if LANG != "tr" or not text or lang == "tr":
+def translate(text):
+    if LANG != "tr" or not text:
         return text
     text = text[:900]
     if text in _tr_cache:
@@ -348,17 +310,16 @@ def tg(method, **payload):
 
 
 def send_signal(item):
-    lang = item["lang"]
-    title_tr = shorten(translate(item["title"], lang))
-    summ = translate(item["summary"], lang) if item["summary"] else ""
+    title_tr = shorten(translate(item["title"]))
+    summ = translate(item["summary"]) if item["summary"] else ""
     esc = html.escape
-
-    parts = [item["urgency"], f"<b>{esc(title_tr)}</b>"]
-    if summ:
-        parts.append(esc(summ))
-    parts.append(f"📰 <a href=\"{esc(item['link'])}\">{esc(item['source'])}</a>\n{item['tags']}")
-    caption = "\n\n".join(parts)
-
+    caption = (
+        f"{item['urgency']}\n\n"
+        f"<b>{esc(title_tr)}</b>\n\n"
+        f"{esc(summ)}\n\n"
+        f"📰 <a href=\"{esc(item['link'])}\">{esc(item['source'])}</a>\n"
+        f"{item['tags']}"
+    )
     if item["video"]:
         ok, _ = tg("sendVideo", chat_id=CHAT_ID, video=item["video"],
                    caption=caption[:1024], parse_mode="HTML")
@@ -372,7 +333,7 @@ def send_signal(item):
     ok, resp = tg("sendMessage", chat_id=CHAT_ID, text=caption[:4096],
                   parse_mode="HTML", disable_web_page_preview=False)
     if not ok:
-        log.error("Gönderilemedi: %s", resp[:300])
+        log.error("Gönderilemedi: %s", resp[:200])
     return ok
 
 
@@ -391,11 +352,11 @@ def fetch_feed(url):
 def collect(state):
     seen = set(state["seen"])
     items = []
-    for f in FEEDS:
+    for name, url, trust in FEEDS:
         try:
-            feed = fetch_feed(f["url"])
+            feed = fetch_feed(url)
             if not feed.entries:
-                log.warning("Boş/erişilemeyen kaynak: %s", f["name"])
+                log.warning("Boş/erişilemeyen kaynak: %s", name)
                 continue
             for e in feed.entries[:25]:
                 link = e.get("link", "")
@@ -403,18 +364,14 @@ def collect(state):
                 if not uid or uid in seen:
                     continue
                 title = clean_text(e.get("title", ""))
-                if f["gnews"]:
-                    # Google News başlığı "Başlık - Kaynak" formatındadır
-                    title = re.sub(r"\s+-\s+[^-]{2,40}$", "", title)
                 if not title:
                     continue
                 items.append({
-                    "uid": uid, "title": title, "link": link, "source": f["name"],
-                    "trust": f["trust"], "lang": f["lang"], "gnews": f["gnews"],
-                    "entry": e,
+                    "uid": uid, "title": title, "link": link, "source": name,
+                    "trust": trust, "entry": e,
                 })
         except Exception as ex:
-            log.error("%s taranamadı: %s", f["name"], ex)
+            log.error("%s taranamadı: %s", name, ex)
     return items
 
 
@@ -425,57 +382,31 @@ def main():
     state = load_state()
     first_run = not state.get("initialized")
     items = collect(state)
-    log.info("%d yeni aday haber (first_run=%s, send_on_first_run=%s, max_age=%d dk)",
-             len(items), first_run, SEND_ON_FIRST_RUN, MAX_AGE_MIN)
+    log.info("%d yeni aday haber", len(items))
 
-    def sort_key(i):
-        age = entry_age_min(i["entry"])
-        return (i["trust"], age if age is not None else 10**9)
-
-    items.sort(key=sort_key)
+    items.sort(key=lambda i: (i["trust"], entry_age_min(i["entry"])))
 
     sent = 0
-    stats = {"eski": 0, "tarihsiz": 0, "spekulasyon": 0, "tekrar": 0, "limit": 0, "hata": 0}
-
     for it in items:
+        state["seen"].append(it["uid"])
         e = it["entry"]
-        uid = it["uid"]
 
-        # İlk çalışmada sadece "görüldü" işaretle
         if first_run and not SEND_ON_FIRST_RUN:
-            state["seen"].append(uid)
+            continue
+        if entry_age_min(e) > MAX_AGE_MIN:
             continue
 
-        age = entry_age_min(e)
-        if age is None:
-            stats["tarihsiz"] += 1
-            state["seen"].append(uid)
-            continue
-        if age > MAX_AGE_MIN:
-            stats["eski"] += 1
-            state["seen"].append(uid)
-            continue
-
-        # Google News özeti başlığın tekrarıdır, kullanma
-        summary_raw = "" if it["gnews"] else clean_text(e.get("summary", ""))
+        summary_raw = clean_text(e.get("summary", ""))
         if is_rumor(it["title"], summary_raw):
-            stats["spekulasyon"] += 1
             log.info("Spekülasyon elendi: %s", it["title"])
-            state["seen"].append(uid)
             continue
         if any(similar(it["title"], t) for t in state["titles"]):
-            stats["tekrar"] += 1
             log.info("Tekrar haber elendi: %s", it["title"])
-            state["seen"].append(uid)
             continue
-
-        # Limit dolduysa seen'e EKLEME -> sonraki çalışmada denensin
         if sent >= MAX_SEND_PER_RUN:
-            stats["limit"] += 1
             continue
 
-        # Google News linki yönlendirmedir, og:image yanlış resim verir
-        image, video = find_media(e, allow_og=not it["gnews"])
+        image, video = find_media(e)
         it.update({
             "summary": summarize(summary_raw),
             "urgency": urgency(it["title"], summary_raw, it["trust"]),
@@ -483,20 +414,15 @@ def main():
             "video": video,
             "tags": make_hashtags(f"{it['title']} {summary_raw}"),
         })
-
         if send_signal(it):
             sent += 1
-            state["seen"].append(uid)
             state["titles"].append(it["title"])
             time.sleep(1.5)
-        else:
-            # Gönderim başarısız -> seen'e ekleme, tekrar denenecek
-            stats["hata"] += 1
 
     state["initialized"] = True
     state["last_run"] = datetime.now(timezone.utc).isoformat()
     save_state(state)
-    log.info("Bitti. Gönderilen: %d | Elenenler: %s", sent, stats)
+    log.info("Bitti. Gönderilen: %d", sent)
 
 
 if __name__ == "__main__":
