@@ -1,48 +1,54 @@
-name: Football News Bot
+name: Football Signal Bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: football-news
+  group: football-bot
   cancel-in-progress: false
 
 jobs:
-  run:
+  run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Python kurulumu
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
+          cache: "pip"
 
-      - run: pip install -r requirements.txt
+      - name: Bağımlılıkları kur
+        run: pip install -r requirements.txt
 
-      - name: Run bot (her 60 sn'de bir, 4 tur)
+      - name: Botu çalıştır
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          BOT_LANG: tr
-          REQUIRE_MEDIA: "false"
-        run: |
-          for i in 1 2 3 4; do
-            python football_news_bot.py || true
-            [ $i -lt 4 ] && sleep 60
-          done
+          MAX_AGE_MIN: "180"
+          MAX_SEND_PER_RUN: "8"
+          SEND_ON_FIRST_RUN: "true"
+        run: python football_bot.py
 
-      - name: Save state
+      - name: State dosyasını kaydet
         if: always()
         run: |
           git config user.name "football-bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add football_state.json || true
-          git diff --staged --quiet || (git commit -m "state update" && git pull --rebase && git push)
+          git config user.email "football-bot@users.noreply.github.com"
+          git add football_state.json
+          if git diff --cached --quiet; then
+            echo "State değişmedi"
+            exit 0
+          fi
+          git commit -m "state güncelle [skip ci]"
+          git pull --rebase origin ${{ github.ref_name }} || true
+          git push
