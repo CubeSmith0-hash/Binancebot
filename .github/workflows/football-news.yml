@@ -2,7 +2,7 @@ name: Football News Bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/30 * * * *"   # sadece yedek tetikleyici; concurrency sayesinde kesintisiz devam eder
   workflow_dispatch:
 
 permissions:
@@ -10,12 +10,12 @@ permissions:
 
 concurrency:
   group: football-news
-  cancel-in-progress: false
+  cancel-in-progress: false   # çalışan iş kesilmez, sıradaki bitince başlar
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -26,17 +26,27 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Run bot (her 60 sn'de bir, 4 tur)
+      - name: Run bot (60 sn'de bir tarar, ~5.7 saat)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           BOT_LANG: tr
-          SEND_ON_FIRST_RUN: "true"
+          SEND_ON_FIRST_RUN: "false"
+          POLL_INTERVAL: "60"
+          RUN_SECONDS: "20400"   # 340 dakika
         run: |
-          for i in 1 2 3 4; do
-            python football_news_bot.py || true
-            [ $i -lt 4 ] && sleep 60
-          done
+          git config user.name "football-bot"
+          git config user.email "bot@users.noreply.github.com"
+          # arka planda 10 dakikada bir state'i repoya kaydet
+          (
+            while true; do
+              sleep 600
+              git add football_state.json 2>/dev/null || true
+              git diff --staged --quiet || (git commit -m "state update" && git pull --rebase -X theirs && git push) || true
+            done
+          ) &
+          python football_news_bot.py
 
       - name: Save state
         if: always()
@@ -44,4 +54,4 @@ jobs:
           git config user.name "football-bot"
           git config user.email "bot@users.noreply.github.com"
           git add football_state.json || true
-          git diff --staged --quiet || (git commit -m "state update" && git pull --rebase && git push)
+          git diff --staged --quiet || (git commit -m "state update" && git pull --rebase -X theirs && git push)
