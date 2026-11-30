@@ -1,6 +1,6 @@
 """
 Futbol Haber Sinyal Botu (sürekli / anlık mod)
-- Güvenilir RSS kaynaklarını her POLL_INTERVAL saniyede bir paralel tarar
+- Güvenilir RSS kaynaklarını (yabancı + Türk) her POLL_INTERVAL saniyede bir paralel tarar
 - Spekülasyon/dedikodu haberlerini eler
 - Aciliyet seviyesi belirler (🔴 / 🟠 / 🟢)
 - Görsel/video ile Telegram kanalına gönderir
@@ -18,6 +18,7 @@ import logging
 from calendar import timegm
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from urllib.parse import quote_plus
 
 import feedparser
 import requests
@@ -33,13 +34,23 @@ ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 LANG = os.environ.get("BOT_LANG", "tr")  # tr = Türkçe özet, en = orijinal
 STATE_FILE = "football_state.json"
 MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "120"))
-MAX_SEND_PER_CYCLE = int(os.environ.get("MAX_SEND_PER_CYCLE", "10"))
+MAX_SEND_PER_CYCLE = int(os.environ.get("MAX_SEND_PER_CYCLE", "15"))
 SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "false").lower() == "true"
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "60"))   # tarama aralığı (sn)
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "0"))         # 0 = tek tur, >0 = bu süre boyunca döngü
 
+
+def gn(query, hl="tr", gl="TR", ceid="TR:tr"):
+    """Google News RSS adresi üretir."""
+    return (
+        "https://news.google.com/rss/search?q=" + quote_plus(query)
+        + f"&hl={hl}&gl={gl}&ceid={ceid}"
+    )
+
+
 # (isim, rss url, güven seviyesi: 1 = resmi/en güvenilir, 2 = prestijli medya)
 FEEDS = [
+    # ---- Yabancı kaynaklar (doğrudan RSS)
     ("UEFA", "https://www.uefa.com/rssfeed/news/rss.xml", 1),
     ("BBC Sport", "https://feeds.bbci.co.uk/sport/football/rss.xml", 1),
     ("Sky Sports", "https://www.skysports.com/rss/12040", 1),
@@ -50,18 +61,38 @@ FEEDS = [
     ("Football Italia", "https://football-italia.net/feed/", 2),
     ("Marca", "https://e00-marca.uecdn.es/rss/futbol/primera-division.xml", 2),
     ("Gazzetta", "https://www.gazzetta.it/rss/calcio.xml", 2),
-    # Doğrudan erişilemeyen siteler: Google News RSS üzerinden
-    ("ESPN", "https://news.google.com/rss/search?q=site:espn.com+soccer+when:3h&hl=en-US&gl=US&ceid=US:en", 2),
-    ("Goal", "https://news.google.com/rss/search?q=site:goal.com+when:3h&hl=en-US&gl=US&ceid=US:en", 2),
-    ("Telegraph", "https://news.google.com/rss/search?q=site:telegraph.co.uk+football+when:3h&hl=en-GB&gl=GB&ceid=GB:en", 2),
-    ("AS", "https://news.google.com/rss/search?q=site:as.com+futbol+when:3h&hl=es&gl=ES&ceid=ES:es", 2),
-    ("L'Équipe", "https://news.google.com/rss/search?q=site:lequipe.fr+football+when:3h&hl=fr&gl=FR&ceid=FR:fr", 2),
+    # ---- Yabancı kaynaklar (Google News üzerinden)
+    ("ESPN", gn("site:espn.com soccer when:3h", "en-US", "US", "US:en"), 2),
+    ("Goal", gn("site:goal.com when:3h", "en-US", "US", "US:en"), 2),
+    ("Telegraph", gn("site:telegraph.co.uk football when:3h", "en-GB", "GB", "GB:en"), 2),
+    ("AS", gn("site:as.com futbol when:3h", "es", "ES", "ES:es"), 2),
+    ("L'Équipe", gn("site:lequipe.fr football when:3h", "fr", "FR", "FR:fr"), 2),
+    # ---- Türk kaynakları (Google News üzerinden)
+    ("TFF", gn("site:tff.org when:6h"), 1),
+    ("TRT Spor", gn("site:trtspor.com.tr futbol when:3h"), 1),
+    ("beIN SPORTS", gn("site:beinsports.com.tr futbol when:3h"), 2),
+    ("Sporx", gn("site:sporx.com futbol when:3h"), 2),
+    ("Fanatik", gn("site:fanatik.com.tr futbol when:3h"), 2),
+    ("Fotomaç", gn("site:fotomac.com.tr futbol when:3h"), 2),
+    ("NTV Spor", gn("site:ntvspor.net futbol when:3h"), 2),
+    ("A Spor", gn("site:aspor.com.tr futbol when:3h"), 2),
+    ("Sabah Spor", gn("site:sabah.com.tr futbol when:3h"), 2),
+    ("Hürriyet", gn("site:hurriyet.com.tr futbol when:3h"), 2),
+    ("Milliyet", gn("site:milliyet.com.tr futbol when:3h"), 2),
+    ("Süper Lig (Genel)", gn("Süper Lig son dakika when:1h"), 2),
 ]
+
+# Bu kaynaklar zaten Türkçe: çeviriye gönderilmez
+TR_SOURCES = {
+    "TFF", "TRT Spor", "beIN SPORTS", "Sporx", "Fanatik", "Fotomaç", "NTV Spor",
+    "A Spor", "Sabah Spor", "Hürriyet", "Milliyet", "Süper Lig (Genel)",
+}
 
 RUMOR_WORDS = [
     "rumour", "rumor", "gossip", "linked with", "eyeing", "eyes move", "tipped to",
     "could join", "wants to sign", "monitoring", "transfer talk", "paper talk",
-    "iddia", "söylenti",
+    "iddia", "söylenti", "kulis", "radarında", "gündeminde", "ilgileniyor",
+    "takip ediyor", "adı geçiyor", "gözdesi", "listesinde",
 ]
 
 RED_WORDS = [
@@ -69,10 +100,18 @@ RED_WORDS = [
     "ruled out", "injury", "injured", "banned", "suspended", "dies", "death",
     "wins the", "champions", "title", "appointed", "resigns", "world record",
     "red card", "scandal", "investigation",
+    # Türkçe
+    "resmen", "açıkladı", "imzaladı", "imzayı attı", "sakatlandı", "sakatlık",
+    "kovuldu", "görevden", "istifa", "şampiyon", "vefat", "hayatını kaybetti",
+    "kırmızı kart", "ceza aldı", "men edildi", "ayrıldı", "son dakika",
+    "kadro dışı", "tff", "pfdk", "disiplin",
 ]
 ORANGE_WORDS = [
     "agree", "agreed", "bid", "deal", "talks", "lineup", "squad", "contract",
     "extend", "return", "doubt", "fitness", "preview", "draw", "fixture",
+    # Türkçe
+    "anlaşma", "anlaştı", "görüşme", "teklif", "sözleşme", "kadro", "ilk 11",
+    "muhtemel 11", "maç önü", "fikstür", "şüpheli", "yeni sezon", "tur atladı",
 ]
 
 HASHTAGS = {
@@ -83,9 +122,12 @@ HASHTAGS = {
     "inter": "#Inter", "milan": "#ACMilan", "napoli": "#Napoli", "psg": "#PSG",
     "galatasaray": "#Galatasaray", "fenerbahçe": "#Fenerbahce", "fenerbahce": "#Fenerbahce",
     "beşiktaş": "#Besiktas", "besiktas": "#Besiktas", "trabzonspor": "#Trabzonspor",
+    "başakşehir": "#Basaksehir", "kasımpaşa": "#Kasimpasa", "adana demirspor": "#AdanaDemirspor",
     "premier league": "#PremierLeague", "la liga": "#LaLiga", "serie a": "#SerieA",
     "bundesliga": "#Bundesliga", "ligue 1": "#Ligue1", "süper lig": "#SüperLig",
-    "champions league": "#UCL", "europa league": "#UEL", "world cup": "#WorldCup",
+    "champions league": "#UCL", "şampiyonlar ligi": "#UCL", "europa league": "#UEL",
+    "avrupa ligi": "#UEL", "world cup": "#WorldCup", "dünya kupası": "#WorldCup",
+    "milli takım": "#Milliler", "tff": "#TFF",
     "fifa": "#FIFA", "uefa": "#UEFA", "mbappe": "#Mbappe", "mbappé": "#Mbappe",
     "haaland": "#Haaland", "messi": "#Messi", "ronaldo": "#Ronaldo", "salah": "#Salah",
 }
@@ -112,8 +154,8 @@ def load_state():
 
 
 def save_state(state):
-    state["seen"] = state["seen"][-6000:]
-    state["titles"] = state["titles"][-400:]
+    state["seen"] = state["seen"][-8000:]
+    state["titles"] = state["titles"][-500:]
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False)
@@ -121,12 +163,17 @@ def save_state(state):
 
 
 # ---------------------------------------------------------------- helpers
+def tlow(text):
+    """Türkçe 'İ' harfini de doğru küçültür."""
+    return (text or "").replace("İ", "i").lower()
+
+
 def clean_text(raw):
     return re.sub(r"\s+", " ", BeautifulSoup(raw or "", "html.parser").get_text(" ")).strip()
 
 
 def tokens(title):
-    return {w for w in re.findall(r"\w+", title.lower()) if len(w) > 3}
+    return {w for w in re.findall(r"\w+", tlow(title)) if len(w) > 3}
 
 
 def similar(a, b):
@@ -177,7 +224,7 @@ def find_media(entry, allow_page_fetch=True):
 
 
 def urgency(title, summary, trust):
-    text = f"{title} {summary}".lower()
+    text = tlow(f"{title} {summary}")
     if any(w in text for w in RED_WORDS):
         return "🔴 ACİL"
     if any(w in text for w in ORANGE_WORDS) or trust == 1:
@@ -186,12 +233,12 @@ def urgency(title, summary, trust):
 
 
 def is_rumor(title, summary):
-    t = f"{title}".lower()
+    t = tlow(title)
     return any(w in t for w in RUMOR_WORDS)
 
 
 def make_hashtags(text):
-    low = text.lower()
+    low = tlow(text)
     tags = []
     for k, v in HASHTAGS.items():
         if k in low and v not in tags:
@@ -326,8 +373,11 @@ def tg(method, **payload):
 
 
 def send_signal(item):
-    title_tr = shorten(translate(item["title"]))
-    summ = translate(item["summary"]) if item["summary"] else ""
+    is_tr = item["source"] in TR_SOURCES
+    title_tr = shorten(item["title"] if is_tr else translate(item["title"]))
+    summ = ""
+    if item["summary"]:
+        summ = item["summary"] if is_tr else translate(item["summary"])
     esc = html.escape
     parts = [item["urgency"], f"<b>{esc(title_tr)}</b>"]
     if summ:
