@@ -7,7 +7,6 @@ Futbol Haber Sinyal Botu
 - Gönderilen haberleri football_state.json içinde tutar (tekrar atmaz)
 
 Gerekli secret'lar: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-Opsiyonel: ANTHROPIC_API_KEY (kaliteli Türkçe çeviri için)
 """
 import os
 import re
@@ -22,16 +21,19 @@ import feedparser
 import requests
 from bs4 import BeautifulSoup
 
+try:
+    from deep_translator import GoogleTranslator
+except Exception:  # çeviri opsiyonel
+    GoogleTranslator = None
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("football-bot")
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 LANG = os.environ.get("BOT_LANG", "tr")  # tr = Türkçe özet, en = orijinal
 STATE_FILE = "football_state.json"
-MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "180"))
+MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "180"))   # en fazla 3 saat eski haber
 MAX_SEND_PER_RUN = int(os.environ.get("MAX_SEND_PER_RUN", "8"))
 SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "false").lower() == "true"
 
@@ -43,15 +45,13 @@ FEEDS = [
     ("ESPN", "https://www.espn.com/espn/rss/soccer/news", 2),
     ("The Guardian", "https://www.theguardian.com/football/rss", 2),
     ("Goal", "https://www.goal.com/feeds/en/news", 2),
-    ("The Independent", "https://www.independent.co.uk/sport/football/rss", 2),
-    ("Telegraph", "https://www.telegraph.co.uk/football/rss.xml", 2),
-    ("FourFourTwo", "https://www.fourfourtwo.com/feeds/all", 2),
     ("Marca", "https://e00-marca.uecdn.es/rss/futbol/primera-division.xml", 2),
     ("AS", "https://as.com/rss/tags/ultimas_noticias.xml", 2),
     ("Gazzetta", "https://www.gazzetta.it/rss/calcio.xml", 2),
     ("L'Équipe", "https://www.lequipe.fr/rss/actu_rss_Football.xml", 2),
 ]
 
+# Spekülasyon filtresi: bunlar başlıkta varsa haber atılmaz
 RUMOR_WORDS = [
     "rumour", "rumor", "gossip", "linked with", "eyeing", "eyes move", "tipped to",
     "could join", "wants to sign", "monitoring", "transfer talk", "paper talk",
@@ -84,14 +84,7 @@ HASHTAGS = {
     "haaland": "#Haaland", "messi": "#Messi", "ronaldo": "#Ronaldo", "salah": "#Salah",
 }
 
-UA = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-    ),
-    "Accept": "application/rss+xml, application/xml, text/xml, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-}
+UA = {"User-Agent": "Mozilla/5.0 (compatible; FootballNewsBot/1.0)"}
 
 
 # ---------------------------------------------------------------- state
@@ -131,7 +124,7 @@ def similar(a, b):
 def entry_age_min(entry):
     t = entry.get("published_parsed") or entry.get("updated_parsed")
     if not t:
-        return 0
+        return 0  # tarih yoksa yeni say
     return (time.time() - timegm(t)) / 60
 
 
@@ -157,7 +150,7 @@ def find_media(entry):
         for src in re.findall(r'<img[^>]+src="([^"]+)"', entry.get("summary", "") or ""):
             image = src
             break
-    if not image and entry.get("link"):
+    if not image and entry.get("link"):  # og:image yedeği
         try:
             r = requests.get(entry["link"], headers=UA, timeout=8)
             og = BeautifulSoup(r.text, "html.parser").find("meta", property="og:image")
@@ -198,98 +191,44 @@ def summarize(text, n_sentences=3, limit=420):
     return out[:limit].rsplit(" ", 1)[0] + "…" if len(out) > limit else out
 
 
-def shorten(text, n=100):
-    """Başlığı kelimenin ortasında kesmeden kısaltır."""
-    if len(text) <= n:
-        return text
-    return text[:n].rsplit(" ", 1)[0].rstrip(",.;:-") + "…"
-
-
-# ---------------------------------------------------------------- çeviri
 _tr_cache = {}
-_fail = {"claude": 0, "gtx": 0, "mymemory": 0}  # 3 hata -> bu çalışmada devre dışı
-MAX_FAIL = 3
-
-
-def _claude(text):
-    r = requests.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={
-            "x-api-key": ANTHROPIC_KEY,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-        json={
-            "model": ANTHROPIC_MODEL,
-            "max_tokens": 600,
-            "messages": [{
-                "role": "user",
-                "content": (
-                    "Aşağıdaki futbol haberi metnini akıcı, doğal ve haber diliyle "
-                    "Türkçeye çevir. Oyuncu, takım ve kişi adlarını değiştirme. "
-                    "Sadece çeviriyi yaz, başka hiçbir şey ekleme.\n\n" + text
-                ),
-            }],
-        },
-        timeout=40,
-    )
-    r.raise_for_status()
-    return r.json()["content"][0]["text"].strip()
-
-
-def _gtx(text):
-    r = requests.get(
-        "https://translate.googleapis.com/translate_a/single",
-        params={"client": "gtx", "sl": "auto", "tl": "tr", "dt": "t", "q": text},
-        headers=UA,
-        timeout=15,
-    )
-    r.raise_for_status()
-    data = r.json()
-    return "".join(p[0] for p in data[0] if p and p[0]).strip()
-
-
-def _mymemory(text):
-    r = requests.get(
-        "https://api.mymemory.translated.net/get",
-        params={"q": text[:450], "langpair": "en|tr"},
-        timeout=15,
-    )
-    r.raise_for_status()
-    out = r.json()["responseData"]["translatedText"]
-    if "MYMEMORY WARNING" in out.upper():
-        raise RuntimeError("MyMemory limit")
-    return out.strip()
 
 
 def translate(text):
     if LANG != "tr" or not text:
         return text
-    text = text[:900]
+    text = text[:450]
     if text in _tr_cache:
         return _tr_cache[text]
 
-    methods = []
-    if ANTHROPIC_KEY:
-        methods.append(("claude", _claude))
-    methods += [("gtx", _gtx), ("mymemory", _mymemory)]
-
     result = None
-    for name, fn in methods:
-        if _fail[name] >= MAX_FAIL:
-            continue
+
+    # 1) Google, 3 deneme, aralara bekleme koyarak
+    if GoogleTranslator is not None:
+        for attempt in range(3):
+            try:
+                result = GoogleTranslator(source="auto", target="tr").translate(text)
+                if result:
+                    break
+            except Exception as e:
+                log.warning("Google çeviri hatası (%s): %s", attempt + 1, str(e)[:80])
+                time.sleep(3 * (attempt + 1))
+
+    # 2) Yedek: MyMemory (ücretsiz, anahtar gerekmez)
+    if not result:
         try:
-            result = fn(text)
-            if result:
-                _fail[name] = 0
-                break
+            r = requests.get(
+                "https://api.mymemory.translated.net/get",
+                params={"q": text, "langpair": "en|tr"},
+                timeout=15,
+            )
+            result = r.json()["responseData"]["translatedText"]
         except Exception as e:
-            _fail[name] += 1
-            log.warning("%s çeviri hatası: %s", name, str(e)[:100])
+            log.warning("MyMemory hatası: %s", e)
 
     result = result or text
     _tr_cache[text] = result
-    time.sleep(0.5)
+    time.sleep(1)  # istekleri yavaşlat
     return result
 
 
@@ -310,7 +249,7 @@ def tg(method, **payload):
 
 
 def send_signal(item):
-    title_tr = shorten(translate(item["title"]))
+    title_tr = translate(item["title"])[:80]
     summ = translate(item["summary"]) if item["summary"] else ""
     esc = html.escape
     caption = (
@@ -338,23 +277,12 @@ def send_signal(item):
 
 
 # ---------------------------------------------------------------- main
-def fetch_feed(url):
-    """RSS'i tarayıcı başlıklarıyla çek, feedparser'a içeriği ver."""
-    try:
-        r = requests.get(url, headers=UA, timeout=15)
-        if r.ok and r.content:
-            return feedparser.parse(r.content)
-    except Exception:
-        pass
-    return feedparser.parse(url, request_headers=UA)
-
-
 def collect(state):
     seen = set(state["seen"])
     items = []
     for name, url, trust in FEEDS:
         try:
-            feed = fetch_feed(url)
+            feed = feedparser.parse(url, request_headers=UA)
             if not feed.entries:
                 log.warning("Boş/erişilemeyen kaynak: %s", name)
                 continue
@@ -384,6 +312,7 @@ def main():
     items = collect(state)
     log.info("%d yeni aday haber", len(items))
 
+    # güvenilir kaynak önce, yeni haber önce
     items.sort(key=lambda i: (i["trust"], entry_age_min(i["entry"])))
 
     sent = 0
@@ -392,7 +321,7 @@ def main():
         e = it["entry"]
 
         if first_run and not SEND_ON_FIRST_RUN:
-            continue
+            continue  # ilk çalışmada eski haberleri flood etme
         if entry_age_min(e) > MAX_AGE_MIN:
             continue
 
