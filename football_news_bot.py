@@ -3,13 +3,12 @@ Futbol Haber Sinyal Botu
 - Güvenilir RSS kaynaklarını tarar (yabancı + Türk medya)
 - Spekülasyon/dedikodu haberlerini eler
 - Aciliyet seviyesi belirler (🔴 / 🟠 / 🟢)
-- Haberin kendi görselini EN YÜKSEK kalitede, varsa videosunu birlikte gönderir
+- Görsel/video ile Telegram kanalına gönderir
 - Gönderilen haberleri football_state.json içinde tutar (tekrar atmaz)
 
 Gerekli secret'lar: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 Opsiyonel: ANTHROPIC_API_KEY (kaliteli Türkçe çeviri için)
 """
-import io
 import os
 import re
 import json
@@ -18,16 +17,10 @@ import html
 import logging
 from calendar import timegm
 from datetime import datetime, timezone
-from urllib.parse import urljoin, urlparse
 
 import feedparser
 import requests
 from bs4 import BeautifulSoup
-
-try:
-    from PIL import Image
-except Exception:
-    Image = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("football-bot")
@@ -38,16 +31,9 @@ ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 LANG = os.environ.get("BOT_LANG", "tr")  # tr = Türkçe özet, en = orijinal
 STATE_FILE = "football_state.json"
-MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "60"))
+MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "60"))   # en fazla 1 saatlik haber
 MAX_SEND_PER_RUN = int(os.environ.get("MAX_SEND_PER_RUN", "8"))
 SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "false").lower() == "true"
-
-# Görsel: bundan küçük (küçük resim/thumbnail) olanlar kullanılmaz
-MIN_IMG_W = int(os.environ.get("MIN_IMG_W", "700"))
-MIN_IMG_H = int(os.environ.get("MIN_IMG_H", "390"))
-MAX_VIDEO_MB = int(os.environ.get("MAX_VIDEO_MB", "45"))  # Telegram bot sınırı 50 MB
-# true yapılırsa görseli/videosu olmayan haber hiç gönderilmez
-REQUIRE_MEDIA = os.environ.get("REQUIRE_MEDIA", "false").lower() == "true"
 
 
 def F(name, url, trust, lang="en", gnews=False):
@@ -88,6 +74,7 @@ FEEDS = [
 RUMOR_WORDS = [
     "rumour", "rumor", "gossip", "linked with", "eyeing", "eyes move", "tipped to",
     "could join", "wants to sign", "monitoring", "transfer talk", "paper talk",
+    # Türkçe
     "iddia", "söylenti", "kulis", "radarında", "gözüne kestirdi", "gözünü dikti",
     "ilgileniyor", "masada", "gündemde", "dedikodu",
 ]
@@ -97,6 +84,7 @@ RED_WORDS = [
     "ruled out", "injury", "injured", "banned", "suspended", "dies", "death",
     "wins the", "champions", "title", "appointed", "resigns", "world record",
     "red card", "scandal", "investigation",
+    # Türkçe
     "resmen", "imzayı attı", "imza attı", "sakatlandı", "sakatlık", "kırmızı kart",
     "istifa", "görevden alındı", "vefat", "hayatını kaybetti", "şampiyon",
     "ceza aldı", "kadro dışı", "yolları ayrıldı", "ayrıldı",
@@ -104,6 +92,7 @@ RED_WORDS = [
 ORANGE_WORDS = [
     "agree", "agreed", "bid", "deal", "talks", "lineup", "squad", "contract",
     "extend", "return", "doubt", "fitness", "preview", "draw", "fixture",
+    # Türkçe
     "anlaşma", "anlaştı", "teklif", "ilk 11", "kadro", "sözleşme", "transfer",
     "karar", "açıklama", "son dakika", "bonservis",
 ]
@@ -135,9 +124,6 @@ UA = {
     "Accept": "application/rss+xml, application/xml, text/xml, */*",
     "Accept-Language": "en-US,en;q=0.9",
 }
-
-BAD_FILE_WORDS = ["logo", "placeholder", "avatar", "sprite", "icon", "blank", "favicon",
-                  "noimage", "no-image", "no_image", "spacer", "pixel"]
 
 
 # ---------------------------------------------------------------- state
@@ -187,6 +173,39 @@ def entry_age_min(entry):
     return (time.time() - timegm(t)) / 60
 
 
+def find_media(entry, allow_og=True):
+    """(image_url, video_url) döndürür."""
+    image, video = None, None
+    for m in entry.get("media_content", []) or []:
+        url, typ = m.get("url"), (m.get("type") or "") + (m.get("medium") or "")
+        if url and "video" in typ:
+            video = video or url
+        elif url:
+            image = image or url
+    for m in entry.get("media_thumbnail", []) or []:
+        if m.get("url"):
+            image = image or m["url"]
+    for l in entry.get("links", []) or []:
+        if l.get("rel") == "enclosure":
+            if "video" in (l.get("type") or ""):
+                video = video or l.get("href")
+            elif "image" in (l.get("type") or ""):
+                image = image or l.get("href")
+    if not image:
+        for src in re.findall(r'<img[^>]+src="([^"]+)"', entry.get("summary", "") or ""):
+            image = src
+            break
+    if not image and allow_og and entry.get("link"):
+        try:
+            r = requests.get(entry["link"], headers=UA, timeout=8)
+            og = BeautifulSoup(r.text, "html.parser").find("meta", property="og:image")
+            if og and og.get("content"):
+                image = og["content"]
+        except Exception:
+            pass
+    return image, video
+
+
 def urgency(title, summary, trust):
     text = low(f"{title} {summary}")
     if any(w in text for w in RED_WORDS):
@@ -218,220 +237,15 @@ def summarize(text, n_sentences=3, limit=420):
 
 
 def shorten(text, n=100):
-    """Metni kelimenin ortasında kesmeden kısaltır."""
+    """Başlığı kelimenin ortasında kesmeden kısaltır."""
     if len(text) <= n:
         return text
     return text[:n].rsplit(" ", 1)[0].rstrip(",.;:-") + "…"
 
 
-def _int(v):
-    try:
-        return int(float(v))
-    except Exception:
-        return 0
-
-
-def uniq(seq):
-    seen, out = set(), []
-    for x in seq:
-        if x and x not in seen:
-            seen.add(x)
-            out.append(x)
-    return out
-
-
-# ---------------------------------------------------------------- medya: aday toplama
-def is_video_url(u):
-    return urlparse(u).path.lower().endswith((".mp4", ".m4v", ".mov"))
-
-
-def decode_gnews(url):
-    """Google News yönlendirme linkini gerçek haber linkine çevirir."""
-    try:
-        from googlenewsdecoder import gnewsdecoder
-        r = gnewsdecoder(url, interval=1)
-        if r.get("status") and r.get("decoded_url"):
-            return r["decoded_url"]
-    except Exception as e:
-        log.warning("Google News linki çözülemedi: %s", str(e)[:80])
-    return None
-
-
-def page_meta(url):
-    """Haber sayfasındaki og:image / og:video bilgilerini alır."""
-    out = {"images": [], "videos": []}
-    try:
-        r = requests.get(url, headers=UA, timeout=12)
-        if not r.ok:
-            return out
-        soup = BeautifulSoup(r.text, "html.parser")
-
-        def metas(*names):
-            vals = []
-            for n in names:
-                tags = soup.find_all("meta", attrs={"property": n}) + \
-                    soup.find_all("meta", attrs={"name": n})
-                for t in tags:
-                    c = t.get("content")
-                    if c:
-                        vals.append(urljoin(url, c))
-            return vals
-
-        out["images"] = metas("og:image", "og:image:secure_url", "twitter:image",
-                              "twitter:image:src")
-        out["videos"] = [v for v in metas("og:video", "og:video:url", "og:video:secure_url",
-                                          "twitter:player:stream") if is_video_url(v)]
-    except Exception as e:
-        log.warning("Sayfa okunamadı: %s", str(e)[:80])
-    return out
-
-
-def rss_media_candidates(entry):
-    imgs, vids = [], []
-    for m in entry.get("media_content", []) or []:
-        url = m.get("url")
-        if not url:
-            continue
-        typ = ((m.get("type") or "") + (m.get("medium") or "")).lower()
-        if "video" in typ or is_video_url(url):
-            if is_video_url(url):
-                vids.append(url)
-        else:
-            imgs.append((_int(m.get("width")), url))
-    for m in entry.get("media_thumbnail", []) or []:
-        if m.get("url"):
-            imgs.append((_int(m.get("width")), m["url"]))
-    for l in entry.get("links", []) or []:
-        if l.get("rel") == "enclosure" and l.get("href"):
-            typ = (l.get("type") or "").lower()
-            if "video" in typ and is_video_url(l["href"]):
-                vids.append(l["href"])
-            elif "image" in typ:
-                imgs.append((0, l["href"]))
-    chunks = [entry.get("summary", "") or ""]
-    for c in entry.get("content", []) or []:
-        chunks.append(c.get("value", "") or "")
-    for chunk in chunks:
-        for src in re.findall(r'<img[^>]+(?:data-src|src)="([^"]+)"', chunk):
-            imgs.append((0, src))
-    imgs.sort(key=lambda x: -x[0])
-    return [u for _, u in imgs], vids
-
-
-def upgrade_urls(u):
-    """Küçük resim URL'sinin büyük/orijinal sürümünü de dener."""
-    out = []
-    out.append(re.sub(r"(ichef\.bbci\.co\.uk/(?:ace/)?(?:standard|news)/)\d+/",
-                      r"\g<1>1024/", u))
-    out.append(re.sub(r"-\d{2,4}x\d{2,4}(\.(?:jpe?g|png|webp))", r"\1", u))
-    if "i.guim.co.uk" in u:
-        out.append(re.sub(r"width=\d+", "width=1200", u))
-    out.append(u)
-    return uniq(out)
-
-
-def download(url, max_mb, referer=None, timeout=20):
-    headers = dict(UA)
-    headers["Accept"] = "*/*"
-    if referer:
-        headers["Referer"] = referer
-    limit = max_mb * 1024 * 1024
-    try:
-        with requests.get(url, headers=headers, stream=True, timeout=timeout) as r:
-            if not r.ok:
-                return None
-            clen = _int(r.headers.get("Content-Length"))
-            if clen and clen > limit:
-                return None
-            buf = bytearray()
-            for chunk in r.iter_content(65536):
-                buf += chunk
-                if len(buf) > limit:
-                    return None
-            return bytes(buf)
-    except Exception:
-        return None
-
-
-# ---------------------------------------------------------------- medya: seçim
-def check_image(data, url=""):
-    """Küçük resim/logo değilse (bytes, w, h) döndürür."""
-    if Image is None or not data or len(data) < 20000:
-        return None
-    name = os.path.basename(urlparse(url).path).lower()
-    if any(w in name for w in BAD_FILE_WORDS):
-        return None
-    try:
-        im = Image.open(io.BytesIO(data))
-        fmt = (im.format or "").upper()
-        im.load()
-    except Exception:
-        return None
-    w, h = im.size
-    if w < MIN_IMG_W or h < MIN_IMG_H:
-        return None
-    # Telegram: JPEG/PNG, w+h <= 10000, dosya <= 10 MB. Değilse yüksek kalitede JPEG'e çevir.
-    if fmt in ("JPEG", "PNG") and len(data) <= 9 * 1024 * 1024 and (w + h) <= 10000:
-        return data, w, h
-    try:
-        im = im.convert("RGB")
-        if max(w, h) > 2560:
-            s = 2560 / max(w, h)
-            im = im.resize((int(w * s), int(h * s)), Image.LANCZOS)
-        buf = io.BytesIO()
-        im.save(buf, "JPEG", quality=95)
-        return buf.getvalue(), im.size[0], im.size[1]
-    except Exception:
-        return None
-
-
-def pick_image(cands, referer):
-    """Adaylar arasından en büyük (en kaliteli) görseli seçer."""
-    best = None
-    for url in cands:
-        data = download(url, 12, referer)
-        res = check_image(data, url) if data else None
-        if res and (best is None or res[1] * res[2] > best[1] * best[2]):
-            best = res
-    return best
-
-
-def pick_video(cands, referer):
-    for url in cands:
-        data = download(url, MAX_VIDEO_MB, referer, timeout=90)
-        if data and len(data) > 200 * 1024 and data[4:8] == b"ftyp":  # geçerli mp4
-            return data
-    return None
-
-
-def get_media(item):
-    """Haberin kendi görseli (en yüksek kalite) ve varsa videosu."""
-    e = item["entry"]
-    page_url = item["link"]
-    if item["gnews"]:
-        real = decode_gnews(page_url)
-        page_url = real or ""
-        if real:
-            item["link"] = real
-
-    meta = page_meta(page_url) if page_url else {"images": [], "videos": []}
-    rss_imgs, rss_vids = rss_media_candidates(e)
-
-    img_cands = []
-    for u in uniq(meta["images"] + rss_imgs):
-        img_cands += upgrade_urls(u)
-    img_cands = uniq(img_cands)[:10]
-    vid_cands = uniq(meta["videos"] + rss_vids)[:3]
-
-    referer = page_url or None
-    photo = pick_image(img_cands, referer) if img_cands else None
-    video = pick_video(vid_cands, referer) if vid_cands else None
-    return photo, video
-
-
 # ---------------------------------------------------------------- çeviri
 _tr_cache = {}
-_fail = {"claude": 0, "gtx": 0, "mymemory": 0}
+_fail = {"claude": 0, "gtx": 0, "mymemory": 0}  # 3 hata -> bu çalışmada devre dışı
 MAX_FAIL = 3
 
 
@@ -518,16 +332,14 @@ def translate(text, lang="en"):
 
 
 # ---------------------------------------------------------------- telegram
-def tg(method, files=None, **payload):
+def tg(method, **payload):
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
     for attempt in range(3):
         try:
-            r = requests.post(url, data=payload, files=files, timeout=120)
+            r = requests.post(url, data=payload, timeout=30)
             if r.status_code == 429:
                 time.sleep(r.json().get("parameters", {}).get("retry_after", 5))
                 continue
-            if not r.ok:
-                log.warning("Telegram %s hata: %s", method, r.text[:200])
             return r.ok, r.text
         except Exception as e:
             log.warning("Telegram hata (%s): %s", attempt + 1, e)
@@ -535,60 +347,32 @@ def tg(method, files=None, **payload):
     return False, "failed"
 
 
-def build_caption(item, title, summ, limit):
-    esc = html.escape
-    footer = (f"📰 <a href=\"{esc(item['link'])}\">{esc(item['source'])}</a>\n"
-              f"{item['tags']}")
-
-    def make(s):
-        parts = [item["urgency"], f"<b>{esc(title)}</b>"]
-        if s:
-            parts.append(esc(s))
-        parts.append(footer)
-        return "\n\n".join(parts)
-
-    cap = make(summ)
-    while len(cap) > limit and summ:
-        summ = shorten(summ, len(summ) - 60) if len(summ) > 60 else ""
-        cap = make(summ)
-    return cap
-
-
 def send_signal(item):
     lang = item["lang"]
-    title = shorten(translate(item["title"], lang))
+    title_tr = shorten(translate(item["title"], lang))
     summ = translate(item["summary"], lang) if item["summary"] else ""
-    photo, video = item.get("photo"), item.get("video")
+    esc = html.escape
 
-    if photo or video:
-        cap = build_caption(item, title, summ, 1024)
-        if photo and video:  # görsel + video birlikte, tek albüm
-            media = [
-                {"type": "photo", "media": "attach://p", "caption": cap, "parse_mode": "HTML"},
-                {"type": "video", "media": "attach://v", "supports_streaming": True},
-            ]
-            ok, _ = tg("sendMediaGroup",
-                       files={"p": ("photo.jpg", photo[0]), "v": ("video.mp4", video)},
-                       chat_id=CHAT_ID, media=json.dumps(media))
-            if ok:
-                return True
-        if video:
-            ok, _ = tg("sendVideo", files={"video": ("video.mp4", video)},
-                       chat_id=CHAT_ID, caption=cap, parse_mode="HTML",
-                       supports_streaming="true")
-            if ok:
-                return True
-        if photo:
-            ok, _ = tg("sendPhoto", files={"photo": ("photo.jpg", photo[0])},
-                       chat_id=CHAT_ID, caption=cap, parse_mode="HTML")
-            if ok:
-                return True
+    parts = [item["urgency"], f"<b>{esc(title_tr)}</b>"]
+    if summ:
+        parts.append(esc(summ))
+    parts.append(f"📰 <a href=\"{esc(item['link'])}\">{esc(item['source'])}</a>\n{item['tags']}")
+    caption = "\n\n".join(parts)
 
-    if REQUIRE_MEDIA:
-        return False
-    cap = build_caption(item, title, summ, 4096)
-    ok, _ = tg("sendMessage", chat_id=CHAT_ID, text=cap, parse_mode="HTML",
-               disable_web_page_preview=False)
+    if item["video"]:
+        ok, _ = tg("sendVideo", chat_id=CHAT_ID, video=item["video"],
+                   caption=caption[:1024], parse_mode="HTML")
+        if ok:
+            return True
+    if item["image"]:
+        ok, _ = tg("sendPhoto", chat_id=CHAT_ID, photo=item["image"],
+                   caption=caption[:1024], parse_mode="HTML")
+        if ok:
+            return True
+    ok, resp = tg("sendMessage", chat_id=CHAT_ID, text=caption[:4096],
+                  parse_mode="HTML", disable_web_page_preview=False)
+    if not ok:
+        log.error("Gönderilemedi: %s", resp[:200])
     return ok
 
 
@@ -620,6 +404,7 @@ def collect(state):
                     continue
                 title = clean_text(e.get("title", ""))
                 if f["gnews"]:
+                    # Google News başlığı "Başlık - Kaynak" formatındadır
                     title = re.sub(r"\s+-\s+[^-]{2,40}$", "", title)
                 if not title:
                     continue
@@ -663,6 +448,7 @@ def main():
         if age > MAX_AGE_MIN:
             continue
 
+        # Google News özeti başlığın tekrarıdır, kullanma
         summary_raw = "" if it["gnews"] else clean_text(e.get("summary", ""))
         if is_rumor(it["title"], summary_raw):
             log.info("Spekülasyon elendi: %s", it["title"])
@@ -673,17 +459,12 @@ def main():
         if sent >= MAX_SEND_PER_RUN:
             continue
 
-        photo, video = get_media(it)
-        log.info("Medya [%s]: foto=%s video=%s", it["title"][:40],
-                 f"{photo[1]}x{photo[2]}" if photo else "yok",
-                 "var" if video else "yok")
-        if REQUIRE_MEDIA and not (photo or video):
-            continue
-
+        # Google News linki yönlendirmedir, og:image yanlış resim verir
+        image, video = find_media(e, allow_og=not it["gnews"])
         it.update({
             "summary": summarize(summary_raw),
             "urgency": urgency(it["title"], summary_raw, it["trust"]),
-            "photo": photo,
+            "image": image,
             "video": video,
             "tags": make_hashtags(f"{it['title']} {summary_raw}"),
         })
