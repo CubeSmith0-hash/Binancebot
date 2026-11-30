@@ -31,7 +31,7 @@ ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 LANG = os.environ.get("BOT_LANG", "tr")  # tr = Türkçe özet, en = orijinal
 STATE_FILE = "football_state.json"
-MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "60"))   # en fazla 1 saatlik haber
+MAX_AGE_MIN = int(os.environ.get("MAX_AGE_MIN", "180"))   # GitHub cron gecikmelerine karşı 3 saat
 MAX_SEND_PER_RUN = int(os.environ.get("MAX_SEND_PER_RUN", "8"))
 SEND_ON_FIRST_RUN = os.environ.get("SEND_ON_FIRST_RUN", "false").lower() == "true"
 
@@ -372,7 +372,7 @@ def send_signal(item):
     ok, resp = tg("sendMessage", chat_id=CHAT_ID, text=caption[:4096],
                   parse_mode="HTML", disable_web_page_preview=False)
     if not ok:
-        log.error("Gönderilemedi: %s", resp[:200])
+        log.error("Gönderilemedi: %s", resp[:300])
     return ok
 
 
@@ -425,7 +425,8 @@ def main():
     state = load_state()
     first_run = not state.get("initialized")
     items = collect(state)
-    log.info("%d yeni aday haber (first_run=%s)", len(items), first_run)
+    log.info("%d yeni aday haber (first_run=%s, send_on_first_run=%s, max_age=%d dk)",
+             len(items), first_run, SEND_ON_FIRST_RUN, MAX_AGE_MIN)
 
     def sort_key(i):
         age = entry_age_min(i["entry"])
@@ -434,29 +435,43 @@ def main():
     items.sort(key=sort_key)
 
     sent = 0
-    for it in items:
-        state["seen"].append(it["uid"])
-        e = it["entry"]
+    stats = {"eski": 0, "tarihsiz": 0, "spekulasyon": 0, "tekrar": 0, "limit": 0, "hata": 0}
 
+    for it in items:
+        e = it["entry"]
+        uid = it["uid"]
+
+        # İlk çalışmada sadece "görüldü" işaretle
         if first_run and not SEND_ON_FIRST_RUN:
+            state["seen"].append(uid)
             continue
 
         age = entry_age_min(e)
         if age is None:
-            log.info("Tarihsiz haber atlandı: %s", it["title"])
+            stats["tarihsiz"] += 1
+            state["seen"].append(uid)
             continue
         if age > MAX_AGE_MIN:
+            stats["eski"] += 1
+            state["seen"].append(uid)
             continue
 
         # Google News özeti başlığın tekrarıdır, kullanma
         summary_raw = "" if it["gnews"] else clean_text(e.get("summary", ""))
         if is_rumor(it["title"], summary_raw):
+            stats["spekulasyon"] += 1
             log.info("Spekülasyon elendi: %s", it["title"])
+            state["seen"].append(uid)
             continue
         if any(similar(it["title"], t) for t in state["titles"]):
+            stats["tekrar"] += 1
             log.info("Tekrar haber elendi: %s", it["title"])
+            state["seen"].append(uid)
             continue
+
+        # Limit dolduysa seen'e EKLEME -> sonraki çalışmada denensin
         if sent >= MAX_SEND_PER_RUN:
+            stats["limit"] += 1
             continue
 
         # Google News linki yönlendirmedir, og:image yanlış resim verir
@@ -468,15 +483,20 @@ def main():
             "video": video,
             "tags": make_hashtags(f"{it['title']} {summary_raw}"),
         })
+
         if send_signal(it):
             sent += 1
+            state["seen"].append(uid)
             state["titles"].append(it["title"])
             time.sleep(1.5)
+        else:
+            # Gönderim başarısız -> seen'e ekleme, tekrar denenecek
+            stats["hata"] += 1
 
     state["initialized"] = True
     state["last_run"] = datetime.now(timezone.utc).isoformat()
     save_state(state)
-    log.info("Bitti. Gönderilen: %d", sent)
+    log.info("Bitti. Gönderilen: %d | Elenenler: %s", sent, stats)
 
 
 if __name__ == "__main__":
