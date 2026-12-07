@@ -447,8 +447,8 @@
     ]
   },
   "SOLUSDT": {
-    "side": "LONG",
-    "ts": 1796659612.8643053
+    "side": "SHORT",
+    "ts": 1796660119.6079514
   },
   "ETHUSDT": {
     "side": "SHORT",
