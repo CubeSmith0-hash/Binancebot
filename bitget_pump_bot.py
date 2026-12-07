@@ -1,463 +1,347 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Bitget USDT-M TUM COIN TARAYICI: Orderbook + Gercek CVD (trade delta) Telegram botu.
-
-Akis (her dongu):
- 1) Tum USDT-M coinleri cek, 24s hacme gore filtrele (MIN_VOL_USD, TOP_N)
- 2) Hizli tarama: her coin icin 1 orderbook snapshot -> imbalance
- 3) Adaylara derin analiz: SNAPSHOTS ortalamasi + gercek trade'lerden CVD/delta
- 4) Imbalance + delta ayni yonde ise LONG / SHORT sinyali Telegram'a
-
-Job icinde RUN_MINUTES boyunca dongude calisir (GitHub Actions'ta surekli calisma icin).
-"""
-
-import os
+import asyncio
 import json
+import logging
+import math
+import os
 import time
-import html
+from collections import defaultdict, deque
 import requests
+import websockets
 
-VERSION = "v4-5dk-tum-coin"
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler()],
+)
 
-BASE = "https://api.bitget.com"
-PRODUCT = "usdt-futures"
+# ---------------------------------------------------------------------------
+# KONFİGÜRASYON VE EŞİK DEĞERLERİ
+# ---------------------------------------------------------------------------
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID")
 
-# ---------------- AYARLAR (env ile degistirilebilir) ----------------
-FIXED_SYMBOLS = [s.strip().upper() for s in os.getenv("SYMBOLS", "").split(",") if s.strip()]
-# SYMBOLS bos birakilirsa TUM USDT-M coinler taranir
+# Taranacak Bitget USDT-M Sembolleri
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"]
 
-TOKEN = os.getenv("TELEGRAM_TOKEN", "")
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# Parametreler
+LARGE_TRADE_THRESHOLD_USD = 50000.0  # Balina işlemi eşiği ($)
+WALL_THRESHOLD_RATIO = 3.5           # Ortalama hacme göre Wall çarpanı
+MIN_CONFLUENCE_SCORE = 70            # Sinyal tetikleme eşiği (0 - 100)
+WS_URL = "wss://ws.bitget.com/v2/ws/public"
 
-# Tarama
-MIN_VOL_USD = float(os.getenv("MIN_VOL_USD", "0"))   # 24s hacim alt siniri
-TOP_N = int(os.getenv("TOP_N", "1000"))                     # hacme gore en cok N coin
-MAX_DEEP = int(os.getenv("MAX_DEEP", "10"))                # dongu basi en fazla derin analiz
-PRE_FACTOR = float(os.getenv("PRE_FACTOR", "0.7"))         # hizli filtre = IMB_THR * bu
-SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))      # dongu araligi (sn)
-RUN_MINUTES = float(os.getenv("RUN_MINUTES", "300"))        # job ici toplam calisma suresi
-GRACE_SEC = int(os.getenv("GRACE_SEC", "150"))             # son dongunun tasabilecegi sure
+# ---------------------------------------------------------------------------
+# ORDERFLOW METRIC ENGINE
+# ---------------------------------------------------------------------------
+class OrderflowEngine:
+    def __init__(self, symbol):
+        self.symbol = symbol
 
-# Orderbook
-DEPTH_LIMIT = 100
-BAND_PCT = float(os.getenv("BAND_PCT", "1.0"))
-SNAPSHOTS = int(os.getenv("SNAPSHOTS", "2"))
-SNAP_GAP = float(os.getenv("SNAP_GAP", "1"))
+        # Orderbook State
+        self.bids = {}  # price -> size
+        self.asks = {}  # price -> size
 
-# CVD
-WINDOW_MIN = int(os.getenv("CVD_WINDOW_MIN", "15"))
-RECENT_MIN = int(os.getenv("CVD_RECENT_MIN", "5"))
-MAX_PAGES = int(os.getenv("MAX_PAGES", "10"))
+        # Trades & CVD State
+        self.trades_history = deque(maxlen=5000)
+        self.cvd_session = 0.0
 
-# Sinyal esikleri
-IMB_THR = float(os.getenv("IMB_THR", "0.15"))
-DELTA_THR = float(os.getenv("DELTA_THR", "0.10"))
-MAX_SPREAD_PCT = float(os.getenv("MAX_SPREAD_PCT", "0.10"))
+        # Price Trackers for Divergence / Sweeps
+        self.price_history = deque(maxlen=3600)
+        self.cvd_history = deque(maxlen=3600)
 
-SL_PCT = float(os.getenv("SL_PCT", "0.6"))
-TP_PCT = float(os.getenv("TP_PCT", "1.2"))
+        # Footprint / Volume Profile (Price Level -> {'buy': float, 'sell': float})
+        self.volume_profile = defaultdict(lambda: {"buy": 0.0, "sell": 0.0})
 
-COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", "30"))
-SEND_NEUTRAL = os.getenv("SEND_NEUTRAL", "0") == "1"   # tarama modunda kapali tut
-START_NOTIFY = os.getenv("START_NOTIFY", "1") == "1"   # job basinda 1 mesaj at
-DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
+    def update_orderbook(self, bids_data, asks_data):
+        for price, size in bids_data:
+            p, s = float(price), float(size)
+            if s == 0:
+                self.bids.pop(p, None)
+            else:
+                self.bids[p] = s
 
-STATE_FILE = os.getenv("STATE_FILE", "state.json")
+        for price, size in asks_data:
+            p, s = float(price), float(size)
+            if s == 0:
+                self.asks.pop(p, None)
+            else:
+                self.asks[p] = s
 
-SESSION = requests.Session()
+    def process_trade(self, price, size, side, timestamp):
+        p, s = float(price), float(size)
+        trade_usd = p * s
+        delta = s if side == "buy" else -s
 
+        self.cvd_session += delta
+        now = time.time()
 
-# ---------------- YARDIMCILAR ----------------
-def log(*a):
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
+        self.trades_history.append({
+            "price": p,
+            "size": s,
+            "usd": trade_usd,
+            "side": side,
+            "delta": delta,
+            "time": now,
+        })
 
+        self.price_history.append((now, p))
+        self.cvd_history.append((now, self.cvd_session))
 
-def get_json(path, params, retries=3):
-    url = BASE + path
-    last = None
-    for i in range(retries):
-        try:
-            r = SESSION.get(url, params=params, timeout=15)
-            if r.status_code == 429:
-                last = "429 rate limit"
-                time.sleep(2 + i * 2)
-                continue
-            j = r.json()
-            if j.get("code") == "00000":
-                return j.get("data")
-            last = f"{j.get('code')} {j.get('msg')}"
-        except Exception as e:
-            last = str(e)
-        time.sleep(1 + i)
-    raise RuntimeError(f"{path} basarisiz: {last}")
+        if side == "buy":
+            self.volume_profile[p]["buy"] += s
+        else:
+            self.volume_profile[p]["sell"] += s
 
+    def compute_obi(self):
+        sorted_bids = sorted(self.bids.items(), key=lambda x: x[0], reverse=True)
+        sorted_asks = sorted(self.asks.items(), key=lambda x: x[0])
 
-def load_state():
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+        if not sorted_bids or not sorted_asks:
+            return {"obi_5": 0, "obi_10": 0, "obi_20": 0, "weighted_obi": 0}
 
+        def calc_ratio(top_n):
+            b_vol = sum(size for _, size in sorted_bids[:top_n])
+            a_vol = sum(size for _, size in sorted_asks[:top_n])
+            total = b_vol + a_vol
+            return (b_vol - a_vol) / total if total > 0 else 0
 
-def save_state(st):
-    # eski kayitlari temizle (dosya sismesin)
-    cut = time.time() - 24 * 3600
-    for k in [k for k, v in st.items() if v.get("ts", 0) < cut]:
-        del st[k]
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(st, f, indent=2)
+        w_bid, w_ask = 0.0, 0.0
+        for i, ((_, b_s), (_, a_s)) in enumerate(zip(sorted_bids[:20], sorted_asks[:20])):
+            weight = 1.0 / math.sqrt(i + 1)
+            w_bid += b_s * weight
+            w_ask += a_s * weight
 
+        w_total = w_bid + w_ask
+        weighted_obi = (w_bid - w_ask) / w_total if w_total > 0 else 0
 
-def fmt_price(p):
-    if p >= 1000:
-        return f"{p:,.2f}"
-    if p >= 1:
-        return f"{p:.4f}"
-    if p >= 0.01:
-        return f"{p:.5f}"
-    return f"{p:.8f}"
+        return {
+            "obi_5": calc_ratio(5),
+            "obi_10": calc_ratio(10),
+            "obi_20": calc_ratio(20),
+            "weighted_obi": weighted_obi,
+        }
 
+    def compute_aggressor_and_whales(self):
+        now = time.time()
+        recent_trades = [t for t in self.trades_history if now - t["time"] <= 300]
 
-def fmt_usd(v):
-    a = abs(v)
-    if a >= 1e6:
-        return f"{v/1e6:.2f}M$"
-    if a >= 1e3:
-        return f"{v/1e3:.1f}K$"
-    return f"{v:.0f}$"
+        if not recent_trades:
+            return {"buy_sell_ratio": 1.0, "whales": []}
 
+        buy_vol = sum(t["size"] for t in recent_trades if t["side"] == "buy")
+        sell_vol = sum(t["size"] for t in recent_trades if t["side"] == "sell")
 
-# ---------------- COIN LISTESI ----------------
-def fetch_universe():
-    if FIXED_SYMBOLS:
-        return FIXED_SYMBOLS
-    data = get_json("/api/v2/mix/market/tickers", {"productType": PRODUCT})
-    rows = []
-    for r in data:
-        try:
-            sym = r["symbol"]
-            vol = float(r.get("usdtVolume") or r.get("quoteVolume") or 0)
-        except Exception:
-            continue
-        if not sym.endswith("USDT"):
-            continue
-        if vol >= MIN_VOL_USD:
-            rows.append((vol, sym))
-    rows.sort(reverse=True)
-    return [s for _, s in rows[:TOP_N]]
+        ratio = buy_vol / sell_vol if sell_vol > 0 else (buy_vol if buy_vol > 0 else 1.0)
+        whales = [t for t in recent_trades if t["usd"] >= LARGE_TRADE_THRESHOLD_USD]
 
+        return {"buy_sell_ratio": ratio, "whales": whales}
 
-# ---------------- ORDERBOOK ----------------
-def fetch_book(symbol):
-    d = get_json("/api/v2/mix/market/merge-depth",
-                 {"symbol": symbol, "productType": PRODUCT, "limit": str(DEPTH_LIMIT)})
-    bids = [(float(p), float(q)) for p, q in d["bids"]]
-    asks = [(float(p), float(q)) for p, q in d["asks"]]
-    return bids, asks
+    def compute_profile_hvn_lvn(self):
+        if not self.volume_profile:
+            return {"hvn": None, "lvn": None}
 
+        totals = {p: v["buy"] + v["sell"] for p, v in self.volume_profile.items()}
+        sorted_levels = sorted(totals.items(), key=lambda x: x[1], reverse=True)
 
-def analyze_book(bids, asks):
-    best_bid, best_ask = bids[0][0], asks[0][0]
-    mid = (best_bid + best_ask) / 2
-    spread_pct = (best_ask - best_bid) / mid * 100
-    lo, hi = mid * (1 - BAND_PCT / 100), mid * (1 + BAND_PCT / 100)
+        hvn = sorted_levels[0][0] if sorted_levels else None
+        lvn = sorted_levels[-1][0] if sorted_levels else None
 
-    bid_lv = [(p, p * q) for p, q in bids if p >= lo]
-    ask_lv = [(p, p * q) for p, q in asks if p <= hi]
-    bid_usd = sum(v for _, v in bid_lv)
-    ask_usd = sum(v for _, v in ask_lv)
-    tot = bid_usd + ask_usd
-    imb = (bid_usd - ask_usd) / tot if tot > 0 else 0.0
+        return {"hvn": hvn, "lvn": lvn}
 
-    sup = max(bid_lv, key=lambda x: x[1]) if bid_lv else (best_bid, 0)
-    res = max(ask_lv, key=lambda x: x[1]) if ask_lv else (best_ask, 0)
+    def detect_absorption_and_sweeps(self):
+        now = time.time()
+        recent_1m = [t for t in self.trades_history if now - t["time"] <= 60]
+        if len(recent_1m) < 10:
+            return {"absorption": None, "sweep": None}
 
-    return {"mid": mid, "spread_pct": spread_pct, "imb": imb,
-            "bid_usd": bid_usd, "ask_usd": ask_usd, "sup": sup, "res": res}
+        prices = [t["price"] for t in recent_1m]
+        max_p, min_p = max(prices), min(prices)
 
+        buy_vol = sum(t["size"] for t in recent_1m if t["side"] == "buy")
+        sell_vol = sum(t["size"] for t in recent_1m if t["side"] == "sell")
 
-def book_snapshots(symbol):
-    res = []
-    for i in range(SNAPSHOTS):
-        try:
-            b, a = fetch_book(symbol)
-            res.append(analyze_book(b, a))
-        except Exception as e:
-            log(symbol, "orderbook hata:", e)
-        if i < SNAPSHOTS - 1:
-            time.sleep(SNAP_GAP)
-    if not res:
-        raise RuntimeError("orderbook alinamadi")
-    avg = lambda k: sum(r[k] for r in res) / len(res)
-    last = res[-1]
-    return {"mid": last["mid"], "spread_pct": avg("spread_pct"), "imb": avg("imb"),
-            "bid_usd": avg("bid_usd"), "ask_usd": avg("ask_usd"),
-            "sup": last["sup"], "res": last["res"], "n": len(res)}
+        absorption = None
+        if prices[-1] >= max_p and sell_vol > buy_vol * 1.8:
+            absorption = "Sell Absorption (Bearish Reversal Risk)"
+        elif prices[-1] <= min_p and buy_vol > sell_vol * 1.8:
+            absorption = "Buy Absorption (Bullish Reversal Risk)"
 
+        sweep = None
+        if len(self.price_history) > 30:
+            p_30s_ago = self.price_history[-30][1]
+            p_now = prices[-1]
+            price_change = (p_now - p_30s_ago) / p_30s_ago
 
-# ---------------- GERCEK TRADE / CVD ----------------
-def _extract_list(data):
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for k in ("fillList", "list", "data"):
-            if isinstance(data.get(k), list):
-                return data[k]
-    return []
+            if price_change > 0.004 and sell_vol > buy_vol * 1.5:
+                sweep = "Liquidity Sweep High (Bearish Stop Hunt)"
+            elif price_change < -0.004 and buy_vol > sell_vol * 1.5:
+                sweep = "Liquidity Sweep Low (Bullish Stop Hunt)"
 
+        return {"absorption": absorption, "sweep": sweep}
 
-def fetch_trades(symbol, window_sec):
-    """Penceredeki gercek islemler: [(ts_ms, side, usd), ...] (side = taker yonu)"""
-    end = int(time.time() * 1000)
-    start = end - window_sec * 1000
-    trades, seen = [], set()
-    cursor = None
+    def detect_orderbook_walls(self):
+        if not self.bids or not self.asks:
+            return {"bid_wall": None, "ask_wall": None}
 
-    for _ in range(MAX_PAGES):
-        params = {"symbol": symbol, "productType": PRODUCT, "limit": "1000",
-                  "startTime": str(start), "endTime": str(end)}
-        if cursor:
-            params["idLessThan"] = cursor
-        try:
-            data = get_json("/api/v2/mix/market/fills-history", params)
-        except Exception as e:
-            log(symbol, "fills-history hata:", e)
-            break
-        rows = _extract_list(data)
-        if not rows:
-            break
-        new = 0
-        for r in rows:
-            tid = str(r.get("tradeId"))
-            if tid in seen:
-                continue
-            seen.add(tid)
-            new += 1
-            p, q = float(r["price"]), float(r["size"])
-            trades.append((int(r["ts"]), str(r["side"]).lower(), p * q))
-        if new == 0 or len(rows) < 1000:
-            break
-        cursor = str(rows[-1].get("tradeId"))
-        time.sleep(0.15)
+        avg_bid_size = sum(self.bids.values()) / max(len(self.bids), 1)
+        avg_ask_size = sum(self.asks.values()) / max(len(self.asks), 1)
 
-    if not trades:
-        try:
-            data = get_json("/api/v2/mix/market/fills",
-                            {"symbol": symbol, "productType": PRODUCT, "limit": "100"})
-            for r in _extract_list(data):
-                ts = int(r["ts"])
-                if ts >= start:
-                    trades.append((ts, str(r["side"]).lower(),
-                                   float(r["price"]) * float(r["size"])))
-        except Exception as e:
-            log(symbol, "fills hata:", e)
-    return trades
+        bid_wall = [(p, s) for p, s in self.bids.items() if s > avg_bid_size * WALL_THRESHOLD_RATIO]
+        ask_wall = [(p, s) for p, s in self.asks.items() if s > avg_ask_size * WALL_THRESHOLD_RATIO]
 
+        return {"bid_wall": bid_wall, "ask_wall": ask_wall}
 
-def analyze_trades(trades, recent_sec):
-    if not trades:
+    def detect_cvd_divergence(self):
+        if len(self.price_history) < 300 or len(self.cvd_history) < 300:
+            return None
+
+        recent_p = [p for _, p in list(self.price_history)[-300:]]
+        recent_cvd = [c for _, c in list(self.cvd_history)[-300:]]
+
+        if recent_p[-1] > max(recent_p[:-30]) and recent_cvd[-1] < max(recent_cvd[:-30]):
+            return "Bearish CVD Divergence"
+
+        if recent_p[-1] < min(recent_p[:-30]) and recent_cvd[-1] > min(recent_cvd[:-30]):
+            return "Bullish CVD Divergence"
+
         return None
-    now = int(time.time() * 1000)
-    buy = sum(u for _, s, u in trades if s == "buy")
-    sell = sum(u for _, s, u in trades if s == "sell")
-    tot = buy + sell
-    delta = buy - sell
-    ratio = delta / tot if tot > 0 else 0.0
 
-    cut = now - recent_sec * 1000
-    rb = sum(u for t, s, u in trades if t >= cut and s == "buy")
-    rs = sum(u for t, s, u in trades if t >= cut and s == "sell")
-    rt = rb + rs
-    r_ratio = (rb - rs) / rt if rt > 0 else 0.0
+# ---------------------------------------------------------------------------
+# SCORING & SIGNAL GENERATOR ENGINE
+# ---------------------------------------------------------------------------
+def calculate_confluence_score(engine: OrderflowEngine):
+    obi = engine.compute_obi()
+    aggressor = engine.compute_aggressor_and_whales()
+    abs_sweep = engine.detect_absorption_and_sweeps()
+    divergence = engine.detect_cvd_divergence()
 
-    covered_min = (now - min(t for t, _, _ in trades)) / 60000
-    return {"buy": buy, "sell": sell, "delta": delta, "ratio": ratio,
-            "r_delta": rb - rs, "r_ratio": r_ratio,
-            "count": len(trades), "covered_min": covered_min}
+    score = 50
+    signals = []
 
+    w_obi = obi["weighted_obi"]
+    score += w_obi * 20
 
-# ---------------- SINYAL ----------------
-def decide(book, tr):
-    if tr is None:
-        return None, "trade verisi yok"
-    if book["spread_pct"] > MAX_SPREAD_PCT:
-        return None, f"spread yuksek (%{book['spread_pct']:.3f})"
+    ratio = aggressor["buy_sell_ratio"]
+    if ratio > 1.5:
+        score += min(15, (ratio - 1) * 10)
+    elif ratio < 0.66:
+        score -= min(15, (1 / ratio - 1) * 10)
 
-    imb, dr, rr = book["imb"], tr["ratio"], tr["r_ratio"]
+    if abs_sweep["absorption"] == "Buy Absorption (Bullish Reversal Risk)":
+        score += 15
+        signals.append("Buy Absorption")
+    elif abs_sweep["absorption"] == "Sell Absorption (Bearish Reversal Risk)":
+        score -= 15
+        signals.append("Sell Absorption")
 
-    if imb >= IMB_THR and dr >= DELTA_THR and rr > 0:
-        return "LONG", "alici baskin + CVD yukari"
-    if imb <= -IMB_THR and dr <= -DELTA_THR and rr < 0:
-        return "SHORT", "satici baskin + CVD asagi"
+    if abs_sweep["sweep"] == "Liquidity Sweep Low (Bullish Stop Hunt)":
+        score += 15
+        signals.append("Sweep Low (Bullish)")
+    elif abs_sweep["sweep"] == "Liquidity Sweep High (Bearish Stop Hunt)":
+        score -= 15
+        signals.append("Sweep High (Bearish)")
 
-    if imb >= IMB_THR and dr < 0:
-        return None, "celiski: orderbook alici ama delta satis"
-    if imb <= -IMB_THR and dr > 0:
-        return None, "celiski: orderbook satici ama delta alis"
-    return None, "esikler asilmadi"
+    if divergence == "Bullish CVD Divergence":
+        score += 15
+        signals.append("Bullish Divergence")
+    elif divergence == "Bearish CVD Divergence":
+        score -= 15
+        signals.append("Bearish Divergence")
 
+    score = max(0, min(100, score))
 
-def strength(book, tr):
-    s = (abs(book["imb"]) / IMB_THR + abs(tr["ratio"]) / DELTA_THR) / 2
-    if s >= 3:
-        return "GUCLU 🔥🔥🔥"
-    if s >= 2:
-        return "ORTA 🔥🔥"
-    return "ZAYIF 🔥"
+    signal_type = "NEUTRAL"
+    if score >= 80:
+        signal_type = "Strong Long"
+    elif score >= 68:
+        signal_type = "Weak Long / Absorption Long"
+    elif score <= 20:
+        signal_type = "Strong Short"
+    elif score <= 32:
+        signal_type = "Weak Short / Absorption Short"
 
+    return round(score, 2), signal_type, signals
 
-def build_message(symbol, side, why, book, tr):
-    mid = book["mid"]
-    if side == "LONG":
-        icon, sl, tp = "🟢", mid * (1 - SL_PCT / 100), mid * (1 + TP_PCT / 100)
-    else:
-        icon, sl, tp = "🔴", mid * (1 + SL_PCT / 100), mid * (1 - TP_PCT / 100)
-
-    return (
-        f"{icon} <b>{side}</b> — <b>{html.escape(symbol)}</b>\n"
-        f"Fiyat: <code>{fmt_price(mid)}</code>\n"
-        f"Guc: {strength(book, tr)}\n"
-        f"Neden: {why}\n\n"
-        f"📖 <b>Orderbook</b> (±%{BAND_PCT:g}, {book['n']} snapshot ort.)\n"
-        f"Imbalance: <b>{book['imb']*100:+.1f}%</b>\n"
-        f"Bid: {fmt_usd(book['bid_usd'])} | Ask: {fmt_usd(book['ask_usd'])}\n"
-        f"Spread: %{book['spread_pct']:.3f}\n"
-        f"Buyuk bid duvari: {fmt_price(book['sup'][0])} ({fmt_usd(book['sup'][1])})\n"
-        f"Buyuk ask duvari: {fmt_price(book['res'][0])} ({fmt_usd(book['res'][1])})\n\n"
-        f"📊 <b>Gercek CVD</b> (son {tr['covered_min']:.0f} dk, {tr['count']} islem)\n"
-        f"Delta: <b>{fmt_usd(tr['delta'])}</b> ({tr['ratio']*100:+.1f}%)\n"
-        f"Alim: {fmt_usd(tr['buy'])} | Satim: {fmt_usd(tr['sell'])}\n"
-        f"Son {RECENT_MIN} dk delta: {fmt_usd(tr['r_delta'])} ({tr['r_ratio']*100:+.1f}%)\n\n"
-        f"🎯 SL: <code>{fmt_price(sl)}</code> | TP: <code>{fmt_price(tp)}</code>\n"
-        f"⚠️ Yatirim tavsiyesi degildir."
-    )
-
-
-def build_neutral(symbol, why, book, tr):
-    t = ""
-    if tr:
-        t = f" | Delta {tr['ratio']*100:+.1f}% (son{RECENT_MIN}dk {tr['r_ratio']*100:+.1f}%)"
-    return (f"⚪ <b>{html.escape(symbol)}</b> sinyal yok ({why})\n"
-            f"Fiyat {fmt_price(book['mid'])} | Imb {book['imb']*100:+.1f}%{t}")
-
-
-def send_telegram(text):
-    if DRY_RUN or not TOKEN or not CHAT_ID:
-        log("[DRY/NO-TELEGRAM]\n" + text)
+# ---------------------------------------------------------------------------
+# TELEGRAM BILDİRİM BOTU
+# ---------------------------------------------------------------------------
+def send_telegram_message(message):
+    if TELEGRAM_BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
+        logging.info(f"[TELEGRAM SIMULATION]\n{message}")
         return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
     try:
-        r = SESSION.post(
-            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
-                  "disable_web_page_preview": True},
-            timeout=15,
-        )
-        if r.status_code != 200:
-            log("Telegram hata:", r.status_code, r.text[:200])
+        requests.post(url, json=payload, timeout=5)
     except Exception as e:
-        log("Telegram istisna:", e)
+        logging.error(f"Telegram mesaj hatasi: {e}")
 
+# ---------------------------------------------------------------------------
+# BITGET WEBSOCKET STREAM HANDLER
+# ---------------------------------------------------------------------------
+async def run_orderflow_bot():
+    engines = {sym: OrderflowEngine(sym) for sym in SYMBOLS}
+    last_signal_time = {sym: 0 for sym in SYMBOLS}
 
-# ---------------- TARAMA ----------------
-def deep_analyze(symbol, state):
-    book = book_snapshots(symbol)
-    tr = analyze_trades(fetch_trades(symbol, WINDOW_MIN * 60), RECENT_MIN * 60)
-    side, why = decide(book, tr)
-
-    dtxt = "-" if not tr else "%+.1f%%" % (tr["ratio"] * 100)
-    log(f"  DERIN {symbol} mid={fmt_price(book['mid'])} imb={book['imb']*100:+.1f}% "
-        f"delta={dtxt} -> {side or 'YOK'} ({why})")
-
-    now = time.time()
-    if side:
-        last = state.get(symbol, {})
-        if last.get("side") == side and now - last.get("ts", 0) < COOLDOWN_MIN * 60:
-            log("  ", symbol, "cooldown, gonderilmedi")
-            return
-        send_telegram(build_message(symbol, side, why, book, tr))
-        state[symbol] = {"side": side, "ts": now}
-    elif SEND_NEUTRAL:
-        send_telegram(build_neutral(symbol, why, book, tr))
-
-
-def scan_cycle(state, deadline, last_universe):
-    try:
-        universe = fetch_universe()
-    except Exception as e:
-        log("Coin listesi alinamadi:", e)
-        universe = last_universe
-        if not universe:
-            return []
-
-    cands = []
-    for sym in universe:
-        if time.time() > deadline:
-            log("Sure sinirina gelindi, tarama kesildi")
-            return universe
+    async for ws in websockets.connect(WS_URL):
         try:
-            b, a = fetch_book(sym)
-            r = analyze_book(b, a)
-            if abs(r["imb"]) >= IMB_THR * PRE_FACTOR and r["spread_pct"] <= MAX_SPREAD_PCT:
-                cands.append((abs(r["imb"]), sym))
+            logging.info("Bitget WebSocket bağlantısı kuruldu.")
+
+            args = []
+            for sym in SYMBOLS:
+                args.append({"instType": "USDT-FUTURES", "channel": "books15", "instId": sym})
+                args.append({"instType": "USDT-FUTURES", "channel": "trade", "instId": sym})
+
+            await ws.send(json.dumps({"op": "subscribe", "args": args}))
+
+            async for message in ws:
+                data = json.loads(message)
+
+                if "arg" not in data or "data" not in data:
+                    continue
+
+                inst_id = data["arg"]["instId"]
+                channel = data["arg"]["channel"]
+                engine = engines.get(inst_id)
+
+                if not engine:
+                    continue
+
+                if channel == "books15":
+                    for book in data["data"]:
+                        engine.update_orderbook(book.get("bids", []), book.get("asks", []))
+
+                elif channel == "trade":
+                    for trade in data["data"]:
+                        engine.process_trade(
+                            trade["price"],
+                            trade["size"],
+                            trade["side"],
+                            trade.get("ts", time.time() * 1000),
+                        )
+
+                score, signal_type, drivers = calculate_confluence_score(engine)
+                now = time.time()
+
+                if signal_type != "NEUTRAL" and (now - last_signal_time[inst_id] > 30):
+                    last_signal_time[inst_id] = now
+                    obi = engine.compute_obi()
+                    msg = (
+                        f"🚨 *BITGET ORDERFLOW SİNYALİ* 🚨\n\n"
+                        f"📌 *Sembol:* `{inst_id}`\n"
+                        f"🎯 *Sinyal Türü:* `{signal_type}`\n"
+                        f"📊 *Confluence Skoru:* `{score}/100`\n"
+                        f"⚖️ *Weighted OBI:* `{round(obi['weighted_obi'], 3)}`\n"
+                        f"🌊 *CVD Session:* `{round(engine.cvd_session, 2)}`\n"
+                        f"🔍 *Tetikleyiciler:* `{', '.join(drivers) if drivers else 'Metrik Akışı'}`"
+                    )
+                    send_telegram_message(msg)
+
+        except websockets.ConnectionClosed:
+            logging.warning("WebSocket bağlantısı koptu. Tekrar bağlanılıyor...")
+            await asyncio.sleep(2)
         except Exception as e:
-            log(sym, "hizli tarama hata:", e)
-        time.sleep(0.05)  # rate limit'e takilmamak icin
-
-    cands.sort(reverse=True)
-    log(f"Tarama: {len(universe)} coin, {len(cands)} aday, "
-        f"ilk {min(len(cands), MAX_DEEP)} derin analiz")
-
-    for _, sym in cands[:MAX_DEEP]:
-        if time.time() > deadline:
-            log("Sure sinirina gelindi, derin analiz kesildi")
-            break
-        try:
-            deep_analyze(sym, state)
-        except Exception as e:
-            log(sym, "derin analiz HATA:", e)
-    return universe
-
-
-def main():
-    state = load_state()
-    started = time.time()
-    end = started + RUN_MINUTES * 60
-    hard_deadline = end + GRACE_SEC
-
-    log(f"BOT {VERSION} basladi | RUN_MINUTES={RUN_MINUTES} SCAN_INTERVAL={SCAN_INTERVAL}sn "
-        f"mod={'sabit liste' if FIXED_SYMBOLS else 'tum USDT-M'} "
-        f"MIN_VOL={MIN_VOL_USD:,.0f} TOP_N={TOP_N} MAX_DEEP={MAX_DEEP}")
-    log(f"Telegram: token={'VAR' if TOKEN else 'YOK'} chat_id={'VAR' if CHAT_ID else 'YOK'} "
-        f"DRY_RUN={DRY_RUN}")
-
-    if START_NOTIFY:
-        send_telegram(f"🤖 Bot {VERSION} basladi ({'sabit liste' if FIXED_SYMBOLS else 'tum USDT-M, top ' + str(TOP_N)}, "
-                      f"{RUN_MINUTES:g} dk)")
-
-    universe = []
-    n = 0
-    while True:
-        t0 = time.time()
-        n += 1
-        log(f"--- Dongu #{n} ---")
-        try:
-            universe = scan_cycle(state, hard_deadline, universe)
-        except Exception as e:
-            log("Dongu HATA:", e)
-        save_state(state)
-        log(f"Dongu #{n} suresi: {time.time() - t0:.0f} sn, taranan coin: {len(universe)}")
-
-        wait = max(0, SCAN_INTERVAL - (time.time() - t0))
-        # bir sonraki dongu icin yeterli sure kalmadiysa cik
-        if time.time() + wait + 30 >= end:
-            break
-        time.sleep(wait)
-
-    log(f"Sure doldu: {(time.time() - started) / 60:.1f} dk, {n} dongu. "
-        f"Cikiliyor (sonraki job devralacak).")
-
+            logging.error(f"Beklenmeyen hata: {e}")
+            await asyncio.sleep(5)
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(run_orderflow_bot())
