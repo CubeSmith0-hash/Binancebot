@@ -2,11 +2,12 @@ name: Orderbook CVD Bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
-  workflow_dispatch:
+    - cron: "*/30 * * * *"   # yedek: zincir koparsa tekrar baslatir
+  workflow_dispatch:          # elle calistirmak icin
 
 permissions:
-  contents: write
+  contents: write             # state.json'u repoya yazmak icin
+  actions: write              # kendini yeniden baslatmak icin
 
 concurrency:
   group: orderbook-cvd-bot
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
 
@@ -29,13 +30,17 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          RUN_MINUTES: "55"
-          SCAN_INTERVAL: "60"
-          MIN_VOL_USD: "5000000"
-          TOP_N: "100"
-          MAX_DEEP: "12"
+          # SYMBOLS bilerek yok -> tum USDT-M coinler taranir
+          RUN_MINUTES: "300"      # 5 saat sonra job biter, asagidaki adim yenisini baslatir
+          SCAN_INTERVAL: "300"    # 5 dakikada bir tam tarama
+          MIN_VOL_USD: "0"        # hacim filtresi yok (cop coinleri elemek icin 1000000 yap)
+          TOP_N: "1000"
+          MAX_DEEP: "10"
+          SNAPSHOTS: "2"
+          SNAP_GAP: "1"
+          START_NOTIFY: "1"
           SEND_NEUTRAL: "0"
-        run: python orderbook_cvd_bot.py
+        run: python -u orderbook_cvd_bot.py
 
       - name: State'i kaydet
         if: always()
@@ -43,4 +48,10 @@ jobs:
           git config user.name "bot"
           git config user.email "bot@users.noreply.github.com"
           git add state.json || true
-          git diff --staged --quiet || (git commit -m "state" && git pull --rebase && git push)
+          git diff --staged --quiet || (git commit -m "state" && git pull --rebase --autostash && git push)
+
+      - name: Kendini yeniden baslat
+        if: success() || failure()   # elle iptal edilirse tekrar baslatma
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run orderbook_cvd.yml --ref "${{ github.ref_name }}"
