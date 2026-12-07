@@ -2,11 +2,11 @@ name: Orderbook CVD Bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # 5 dk (GitHub'in en kisa araligi, gecikebilir)
-  workflow_dispatch:         # elle calistirmak icin
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
 
 permissions:
-  contents: write            # state.json'u repoya yazmak icin
+  contents: write
 
 concurrency:
   group: orderbook-cvd-bot
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -29,8 +29,11 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SYMBOLS: "BTCUSDT,ETHUSDT,SOLUSDT,NEARUSDT"
-          # Test icin sinyal yokken de ozet atsin istersen "1" yap:
+          RUN_MINUTES: "55"
+          SCAN_INTERVAL: "60"
+          MIN_VOL_USD: "5000000"
+          TOP_N: "100"
+          MAX_DEEP: "12"
           SEND_NEUTRAL: "0"
         run: python orderbook_cvd_bot.py
 
