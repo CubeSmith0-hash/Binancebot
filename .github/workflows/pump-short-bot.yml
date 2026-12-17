@@ -1,0 +1,42 @@
+name: pump-short-bot
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # 5 dakikada bir (GitHub gecikebilir)
+  workflow_dispatch:         # elle calistirma
+
+concurrency:
+  group: pump-short-bot
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Tekrar sinyali onlemek icin state dosyasini calistirmalar arasi koru
+      - name: State geri yukle
+        uses: actions/cache/restore@v4
+        with:
+          path: bot_state.json
+          key: botstate-${{ github.run_id }}
+          restore-keys: botstate-
+
+      - name: Tara
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: python pump_short_bot.py --once --min-pump 0.25 --dusus 0.08
+
+      - name: State kaydet
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: bot_state.json
+          key: botstate-${{ github.run_id }}
