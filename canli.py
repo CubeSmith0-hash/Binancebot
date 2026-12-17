@@ -11,7 +11,7 @@ TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 LOOP_MINUTES = int(os.environ.get("LOOP_MINUTES", "330"))  # ne kadar süre çalışsın
-MIN_PCT = 5.0             # 5dk mum (kapanış/açılış) en az % kaç yükselmeli
+MIN_PCT = 10.0             # 5dk mum (kapanış/açılış) en az % kaç yükselmeli
 MAX_PCT = 999.0            # en fazla % kaç
 MIN_CANDLE_VOL = 0         # mumdaki en az USDT hacim (0 = kapalı)
 MIN_24H_VOL = 50_000       # 24 saatlik USDT hacmi bunun altındaki coinler taranmaz
