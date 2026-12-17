@@ -1,0 +1,45 @@
+name: pump-short-bot
+
+on:
+  schedule:
+    - cron: "0 * * * *"     # her saat basi tetikle; calisan is varsa sirada bekler
+  workflow_dispatch:         # elle baslatma
+
+# Ayni anda tek is calissin; yeni tetikleme mevcut isi iptal etmez, siraya girer
+concurrency:
+  group: pump-short-bot
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355     # GitHub limiti 360 dk
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: State geri yukle
+        uses: actions/cache/restore@v4
+        with:
+          path: bot_state.json
+          key: botstate-${{ github.run_id }}
+          restore-keys: botstate-
+
+      # Bot kendi icinde her 300 sn (5 dk) tarar; 350 dk sonra temiz sekilde durur
+      - name: Surekli tara (5 dk aralikla)
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          timeout 350m python pump_short_bot.py --min-pump 0.25 --dusus 0.08 --aralik 300 || true
+
+      - name: State kaydet
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: bot_state.json
+          key: botstate-${{ github.run_id }}
