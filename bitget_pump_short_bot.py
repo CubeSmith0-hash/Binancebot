@@ -18,8 +18,8 @@ import logging
 import requests
 
 # ===================== AYARLAR =====================
-PUMP_MIN_PCT = 15.0        # 24s içinde en az %X pump yapmış coinler (low24h -> high24h)
-DROP_FROM_TOP_PCT = 5.0    # Tepeden %X düşünce SHORT sinyali
+PUMP_MIN_PCT = 30.0        # 24s içinde en az %X pump yapmış coinler (low24h -> high24h)
+DROP_FROM_TOP_PCT = 8.0    # Tepeden %X düşünce SHORT sinyali
 # Birden fazla kademe istersen: [8, 12, 16] gibi. Her kademe için bir kez sinyal verir.
 DROP_LEVELS = [DROP_FROM_TOP_PCT]
 MAX_DROP_PCT = 40.0        # Tepeden bundan fazla düştüyse sinyal verme (çok geç)
@@ -95,7 +95,9 @@ def notify(text: str):
 
 def scan():
     now = time.time()
-    for t in fetch_tickers():
+    tickers = fetch_tickers()
+    best = None
+    for t in tickers:
         try:
             symbol = t["symbol"]
             last = float(t["lastPr"])
@@ -109,6 +111,8 @@ def scan():
             continue
 
         pump_pct = (high / low - 1) * 100
+        if best is None or pump_pct > best[1]:
+            best = (symbol, pump_pct, (high - last) / high * 100)
         if pump_pct < PUMP_MIN_PCT:
             continue
 
@@ -133,12 +137,17 @@ def scan():
                 f"24s hacim: {vol:,.0f} USDT"
             )
 
+    log.info("%d coin tarandı | en yüksek pump: %s", len(tickers),
+             f"{best[0]} +%{best[1]:.1f} (tepeden -%{best[2]:.1f})" if best else "yok")
+
 
 def main():
     log.info(
         "Bot başladı | pump>=%%%s | düşüş kademeleri=%s | tarama=%ss",
         PUMP_MIN_PCT, DROP_LEVELS, SCAN_INTERVAL_SEC,
     )
+    if os.getenv("SEND_STARTUP", "1") == "1":
+        notify(f"✅ Bot çalışıyor. Pump>=%{PUMP_MIN_PCT}, düşüş={DROP_LEVELS}")
     start = time.time()
     while True:
         try:
