@@ -18,8 +18,8 @@ import logging
 import requests
 
 # ===================== AYARLAR =====================
-PUMP_MIN_PCT = 30.0        # 24s içinde en az %X pump yapmış coinler (low24h -> high24h)
-DROP_FROM_TOP_PCT = 8.0    # Tepeden %X düşünce SHORT sinyali
+PUMP_MIN_PCT = 15.0        # 24s içinde en az %X pump yapmış coinler (low24h -> high24h)
+DROP_FROM_TOP_PCT = 5.0    # Tepeden %X düşünce SHORT sinyali
 # Birden fazla kademe istersen: [8, 12, 16] gibi. Her kademe için bir kez sinyal verir.
 DROP_LEVELS = [DROP_FROM_TOP_PCT]
 MAX_DROP_PCT = 40.0        # Tepeden bundan fazla düştüyse sinyal verme (çok geç)
@@ -32,8 +32,8 @@ PRODUCT_TYPE = "USDT-FUTURES"
 BASE_URL = "https://api.bitget.com"
 TICKERS_ENDPOINT = "/api/v2/mix/market/tickers"
 
-TG_TOKEN = os.getenv("TG_TOKEN")
-TG_CHAT_ID = os.getenv("TG_CHAT_ID")
+TG_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TG_TOKEN")
+TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TG_CHAT_ID")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,7 +44,7 @@ log = logging.getLogger("bot")
 
 STATE_FILE = os.getenv("STATE_FILE", "state.json")
 # GitHub Actions için: kaç dakika çalışıp çıksın (0 = sonsuz)
-MAX_RUNTIME_MIN = int(os.getenv("MAX_RUNTIME_MIN", "0"))
+MAX_RUNTIME_MIN = int(os.getenv("LOOP_MINUTES") or os.getenv("MAX_RUNTIME_MIN") or "0")
 
 
 def load_state():
