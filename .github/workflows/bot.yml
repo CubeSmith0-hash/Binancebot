@@ -1,0 +1,46 @@
+name: Bitget Pump Short Bot
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # her 6 saatte bir yeniden başlar
+  workflow_dispatch:         # elle de başlatabilirsin
+
+# Aynı anda iki bot çalışmasın
+concurrency:
+  group: bitget-bot
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests
+
+      # Sinyal geçmişini (state.json) çalışmalar arasında koru
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: bot-state-${{ github.run_id }}
+          restore-keys: bot-state-
+
+      - name: Run bot
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          MAX_RUNTIME_MIN: "345"
+        run: python bitget_pump_short_bot.py
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: bot-state-${{ github.run_id }}
