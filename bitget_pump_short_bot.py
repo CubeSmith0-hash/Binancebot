@@ -18,8 +18,8 @@ import logging
 import requests
 
 # ===================== AYARLAR =====================
-PUMP_MIN_PCT = 15.0        # 24s içinde en az %X pump yapmış coinler (low24h -> high24h)
-DROP_FROM_TOP_PCT = 8.0    # Tepeden %X düşünce SHORT sinyali
+PUMP_MIN_PCT = 17.0        # 24s içinde en az %X pump yapmış coinler (low24h -> high24h)
+DROP_FROM_TOP_PCT = 10.0    # Tepeden %X düşünce SHORT sinyali
 # Birden fazla kademe istersen: [8, 12, 16] gibi. Her kademe için bir kez sinyal verir.
 DROP_LEVELS = [DROP_FROM_TOP_PCT]
 MAX_DROP_PCT = 40.0        # Tepeden bundan fazla düştüyse sinyal verme (çok geç)
