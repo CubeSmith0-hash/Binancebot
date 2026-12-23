@@ -17,7 +17,7 @@ import requests
 # ===================== AYARLAR =====================
 PUMP_MIN_PCT = 25.0          # 24 saatte en az %25 yükselmiş olacak
 DROP_LEVELS = [10.0]         # Tepeden en az %10 düşünce sinyal. Çoklu: [10, 15, 20]
-MAX_DROP_PCT = 15.0         # Tepeden %15'ten fazla düşmüşse sinyal verme (geç kalınmış sayılır)
+MAX_DROP_PCT = 40.0         # Tepeden %15'ten fazla düşmüşse sinyal verme (geç kalınmış sayılır)
 MIN_USDT_VOLUME = 1_000_000  # 24s min USDT hacmi (düşürmek için 300_000 yap)
 SCAN_INTERVAL_SEC = 30       # Kaç saniyede bir taransın
 COOLDOWN_HOURS = 24          # Aynı coin+kademe için tekrar sinyal bekleme süresi
