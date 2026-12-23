@@ -3,9 +3,10 @@
 Bitget USDT-M Futures - Pump sonrası SHORT sinyal botu (sadece sinyal, işlem açmaz)
 
 Mantık:
-  1) Son 24 saatteki 15 dk mumlardan GERÇEK TEPE bulunur.
+  1) Son 24 saatteki mumlardan GERÇEK TEPE bulunur.
   2) Pump = tepeden ÖNCEKİ en düşük noktadan tepeye yükseliş (>= PUMP_MIN_PCT).
-  3) Güncel fiyat tepeden >= DROP_LEVELS kadar düştüğü ANDA short sinyali gelir.
+  3) Tepeden SONRAKİ bir mum, kapanışını tepeden >= DROP_LEVELS düşük yaparsa
+     (mum KAPANIŞI baz alınır, kapanmamış mum sayılmaz) short sinyali gelir.
 """
 
 import os
@@ -16,14 +17,15 @@ import requests
 
 # ===================== AYARLAR =====================
 PUMP_MIN_PCT = 25.0          # 24 saatte en az %25 yükselmiş olacak
-DROP_LEVELS = [10.0]         # Tepeden en az %10 düşünce sinyal. Çoklu: [10, 15, 20]
-MAX_DROP_PCT = 40.0         # Tepeden %15'ten fazla düşmüşse sinyal verme (geç kalınmış sayılır)
+DROP_LEVELS = [10.0]         # Mum kapanışı tepeden en az %10 aşağıda. Çoklu: [10, 15, 20]
 MIN_USDT_VOLUME = 1_000_000  # 24s min USDT hacmi (düşürmek için 300_000 yap)
 SCAN_INTERVAL_SEC = 30       # Kaç saniyede bir taransın
 COOLDOWN_HOURS = 24          # Aynı coin+kademe için tekrar sinyal bekleme süresi
 PRODUCT_TYPE = "USDT-FUTURES"
-CANDLE_GRANULARITY = "15m"
+CANDLE_GRANULARITY = "15m"   # 5m, 15m, 30m, 1H
 # ===================================================
+
+CANDLE_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1H": 3_600_000}[CANDLE_GRANULARITY]
 
 BASE_URL = "https://api.bitget.com"
 TICKERS_ENDPOINT = "/api/v2/mix/market/tickers"
@@ -58,7 +60,8 @@ def save_state():
         log.warning("State kaydedilemedi: %s", e)
 
 
-sent = load_state()  # "SYMBOL|level" -> son sinyal zamanı
+sent = load_state()      # "SYMBOL|level" -> son sinyal zamanı
+last_checked = {}        # symbol -> en son değerlendirilen kapanmış mum zamanı (gereksiz API çağrısını önler)
 
 
 def api_get(path, params):
@@ -75,15 +78,16 @@ def fetch_tickers():
 
 
 def fetch_candles_24h(symbol):
-    """Son 24 saatin 15 dk mumları: [(ts_ms, high, low), ...] eskiden yeniye."""
+    """Son 24 saatin mumları: [(ts_ms, high, low, close), ...] eskiden yeniye."""
+    limit = min(1000, 24 * 3_600_000 // CANDLE_MS + 4)
     rows = api_get(CANDLES_ENDPOINT, {
         "symbol": symbol,
         "productType": PRODUCT_TYPE,
         "granularity": CANDLE_GRANULARITY,
-        "limit": "100",
+        "limit": str(limit),
     })
-    cutoff = int(time.time() * 1000) - 24 * 3600 * 1000
-    out = [(int(x[0]), float(x[2]), float(x[3])) for x in rows if int(x[0]) >= cutoff]
+    cutoff = int(time.time() * 1000) - 24 * 3_600_000
+    out = [(int(x[0]), float(x[2]), float(x[3]), float(x[4])) for x in rows if int(x[0]) >= cutoff]
     out.sort(key=lambda c: c[0])
     return out
 
@@ -109,10 +113,35 @@ def notify(text: str):
         log.error("Telegram gönderilemedi: %s", e)
 
 
+def find_signal(candles, now_ms, level):
+    """
+    candles: [(ts, high, low, close)] eskiden yeniye.
+    Dönüş: (pump_pct, low_before, peak, peak_ts, sig_candle, drop_pct) ya da None.
+    Sadece KAPANMIŞ mumlar sinyal mumu olabilir.
+    """
+    peak_i = max(range(len(candles)), key=lambda i: candles[i][1])
+    peak_ts, peak = candles[peak_i][0], candles[peak_i][1]
+    low_before = min(c[2] for c in candles[: peak_i + 1])
+    if low_before <= 0:
+        return None
+    pump_pct = (peak / low_before - 1) * 100
+    if pump_pct < PUMP_MIN_PCT:
+        return None
+
+    for c in candles[peak_i + 1:]:
+        if c[0] + CANDLE_MS > now_ms:      # henüz kapanmamış mum
+            continue
+        drop_pct = (peak - c[3]) / peak * 100
+        if drop_pct >= level:
+            return pump_pct, low_before, peak, peak_ts, c, drop_pct
+    return None
+
+
 def scan():
     now = time.time()
+    now_ms = int(now * 1000)
+    latest_closed_ts = (now_ms // CANDLE_MS) * CANDLE_MS - CANDLE_MS
     tickers = fetch_tickers()
-    min_level = min(DROP_LEVELS)
     best = None
     candidates = 0
 
@@ -128,18 +157,18 @@ def scan():
         if low <= 0 or high <= 0 or last <= 0:
             continue
 
-        # Hızlı ön eleme (ticker'dan). Gerçek hesap mumlarla aşağıda yapılır.
-        rough_pump = (high / low - 1) * 100
-        rough_drop = (high - last) / high * 100
+        rough_pump = (high / low - 1) * 100   # ön eleme (gerçek hesap mumlarla)
         if best is None or rough_pump > best[1]:
-            best = (symbol, rough_pump, rough_drop)
-        if vol < MIN_USDT_VOLUME or rough_pump < PUMP_MIN_PCT or rough_drop < min_level:
+            best = (symbol, rough_pump)
+        if vol < MIN_USDT_VOLUME or rough_pump < PUMP_MIN_PCT:
             continue
 
-        # Zaten sinyali verilmiş tüm kademeler için cooldown'daysa mum çekme
         pending = [lv for lv in sorted(DROP_LEVELS)
                    if now - sent.get(f"{symbol}|{lv}", 0) >= COOLDOWN_HOURS * 3600]
         if not pending:
+            continue
+        # Yeni kapanmış mum yoksa tekrar bakmaya gerek yok
+        if last_checked.get(symbol) == latest_closed_ts:
             continue
 
         candidates += 1
@@ -150,43 +179,37 @@ def scan():
             continue
         if len(candles) < 4:
             continue
+        last_checked[symbol] = latest_closed_ts
 
-        # Son 24 saatin GERÇEK tepesi ve o tepeden ÖNCEKİ dip
-        peak_i = max(range(len(candles)), key=lambda i: candles[i][1])
-        peak_ts, peak, _ = candles[peak_i]
-        low_before = min(c[2] for c in candles[: peak_i + 1])
-        if low_before <= 0:
-            continue
-
-        pump_pct = (peak / low_before - 1) * 100
-        drop_pct = (peak - last) / peak * 100
-        if pump_pct < PUMP_MIN_PCT or drop_pct > MAX_DROP_PCT:
-            continue
-
-        mins_ago = int((now * 1000 - peak_ts) / 60000)
         for level in pending:
-            if drop_pct < level:
+            res = find_signal(candles, now_ms, level)
+            if not res:
                 continue
+            pump_pct, low_before, peak, peak_ts, c, drop_pct = res
             sent[f"{symbol}|{level}"] = now
             save_state()
+            peak_ago = int((now_ms - peak_ts) / 60000)
+            close_ago = int((now_ms - (c[0] + CANDLE_MS)) / 60000)
             notify(
                 f"🔻 SHORT SİNYALİ: {symbol}\n"
                 f"24s pump: +%{pump_pct:.1f} ({low_before} → {peak})\n"
-                f"Tepe: {peak} (~{mins_ago} dk önce)\n"
-                f"Şu an: {last}\n"
-                f"Tepeden düşüş: %{drop_pct:.2f} (kademe: %{level})\n"
+                f"Tepe: {peak} (~{peak_ago} dk önce)\n"
+                f"{CANDLE_GRANULARITY} mum kapanışı: {c[3]} (~{close_ago} dk önce)\n"
+                f"Tepeden kapanış düşüşü: %{drop_pct:.2f} (kademe: %{level})\n"
+                f"Şu anki fiyat: {last}\n"
                 f"24s hacim: {vol:,.0f} USDT"
             )
 
     log.info("%d coin tarandı | aday: %d | en yüksek pump: %s", len(tickers), candidates,
-             f"{best[0]} +%{best[1]:.1f} (tepeden -%{best[2]:.1f})" if best else "yok")
+             f"{best[0]} +%{best[1]:.1f}" if best else "yok")
 
 
 def main():
-    log.info("Bot başladı | pump>=%%%s | düşüş kademeleri=%s | tarama=%ss",
-             PUMP_MIN_PCT, DROP_LEVELS, SCAN_INTERVAL_SEC)
+    log.info("Bot başladı | pump>=%%%s | kapanış düşüşü=%s | mum=%s | tarama=%ss",
+             PUMP_MIN_PCT, DROP_LEVELS, CANDLE_GRANULARITY, SCAN_INTERVAL_SEC)
     if os.getenv("SEND_STARTUP", "1") == "1":
-        notify(f"✅ Bot çalışıyor. 24s pump>=%{PUMP_MIN_PCT}, tepeden düşüş>={DROP_LEVELS}")
+        notify(f"✅ Bot çalışıyor. 24s pump>=%{PUMP_MIN_PCT}, "
+               f"{CANDLE_GRANULARITY} mum kapanışı tepeden >=%{DROP_LEVELS} düşük")
     start = time.time()
     while True:
         try:
