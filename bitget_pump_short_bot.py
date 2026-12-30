@@ -16,7 +16,7 @@ import logging
 import requests
 
 # ===================== AYARLAR =====================
-PUMP_MIN_PCT = 15.0          # 24 saatte en az %15 pump (tepeden önceki dipten tepeye)
+PUMP_MIN_PCT = 20.0          # 24 saatte en az %15 pump (tepeden önceki dipten tepeye)
 DROP_MIN_PCT = 10.0          # Tepeden en az %10 düştüğü an sinyal
 MIN_USDT_VOLUME = 500_000  # 24s min USDT hacmi (düşürmek için 300_000)
 SCAN_INTERVAL_SEC = 30       # Kaç saniyede bir taransın
